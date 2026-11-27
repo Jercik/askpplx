@@ -1,8 +1,15 @@
 import { z } from "zod";
 
 import type { OutputItem, Usage } from "./agent-event-schema.js";
-import { eventSchema } from "./agent-event-schema.js";
-import type { PerplexityPart, PerplexitySource } from "./perplexity-result.js";
+import {
+  eventSchema,
+  fetchResultsItemSchema,
+  messageItemSchema,
+  searchResultsItemSchema,
+} from "./agent-event-schema.js";
+import type { PerplexityPart } from "./perplexity-result.js";
+import { createSourceCollector } from "./source-collector.js";
+import { createTextTracker, type TextLocation } from "./text-tracker.js";
 import {
   convertProviderMetadata,
   convertUsage,
@@ -10,63 +17,42 @@ import {
   searchResultSource,
 } from "./perplexity-result.js";
 
-function textId(itemId?: string | null, outputIndex?: number | null, contentIndex?: number | null) {
-  const id = itemId ?? String(outputIndex ?? "text");
-  return contentIndex === undefined || contentIndex === null || contentIndex === 0
-    ? id
-    : `${id}:${String(contentIndex)}`;
+function parseOrThrow<Schema extends z.ZodType>(schema: Schema, value: unknown): z.infer<Schema> {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) {
+    throw new Error(`Unexpected event from the Perplexity API: ${z.prettifyError(parsed.error)}`);
+  }
+  return parsed.data;
+}
+
+function* textPart(text: string | undefined): Generator<PerplexityPart> {
+  if (text !== undefined) {
+    yield { type: "text-delta", text };
+  }
+}
+
+function locationOf(event: {
+  item_id?: string | null;
+  output_index?: number | null;
+  content_index?: number | null;
+}): TextLocation {
+  return {
+    itemId: event.item_id,
+    outputIndex: event.output_index,
+    contentIndex: event.content_index,
+  };
 }
 
 export async function* interpretAgentEvents(
   events: AsyncIterable<unknown>,
 ): AsyncGenerator<PerplexityPart> {
-  const texts = new Map<string, { text: string; ended: boolean }>();
-  const numberedSources = new Map<string, PerplexitySource>();
-  const unnumberedSources = new Map<string, PerplexitySource>();
+  const texts = createTextTracker();
+  const sources = createSourceCollector();
   const searchQueries: string[] = [];
   let activeReasoning = false;
   let usage: Usage | null | undefined;
   let completed = false;
-
-  function* emitTextDelta(id: string, delta: string): Generator<PerplexityPart> {
-    let state = texts.get(id);
-    if (state?.ended) {
-      return;
-    }
-    if (!state) {
-      state = { text: "", ended: false };
-      texts.set(id, state);
-    }
-    state.text += delta;
-    yield { type: "text-delta", text: delta };
-  }
-
-  function* finishText(id: string, text?: string | null): Generator<PerplexityPart> {
-    const state = texts.get(id);
-    if (state?.ended) {
-      return;
-    }
-    const emitted = state?.text ?? "";
-    if (text && text.startsWith(emitted) && text.length > emitted.length) {
-      yield* emitTextDelta(id, text.slice(emitted.length));
-    }
-    const finalState = texts.get(id);
-    if (finalState) {
-      finalState.ended = true;
-    }
-  }
-
-  function addSource(source: PerplexitySource): void {
-    if (numberedSources.has(source.url)) {
-      return;
-    }
-    if (typeof source.providerMetadata?.perplexity.resultId === "number") {
-      unnumberedSources.delete(source.url);
-      numberedSources.set(source.url, source);
-    } else if (!unnumberedSources.has(source.url)) {
-      unnumberedSources.set(source.url, source);
-    }
-  }
+  let incompleteReason: string | undefined;
 
   function collectQueries(queries?: string[] | null): void {
     for (const query of queries ?? []) {
@@ -78,13 +64,14 @@ export async function* interpretAgentEvents(
 
   function* finishItem(item: OutputItem, outputIndex?: number | null): Generator<PerplexityPart> {
     if (item.type === "message") {
-      for (const [contentIndex, part] of (item.content ?? []).entries()) {
+      const message = parseOrThrow(messageItemSchema, item);
+      for (const [contentIndex, part] of (message.content ?? []).entries()) {
         if (part.type === "output_text") {
-          yield* finishText(textId(item.id, outputIndex, contentIndex), part.text);
+          yield* textPart(texts.finish({ itemId: item.id, outputIndex, contentIndex }, part.text));
         }
         for (const annotation of part.annotations ?? []) {
           if (annotation.url !== undefined) {
-            addSource({
+            sources.add({
               type: "source",
               sourceType: "url",
               id: annotation.url,
@@ -96,14 +83,15 @@ export async function* interpretAgentEvents(
       }
     }
     if (item.type === "search_results") {
-      collectQueries(item.queries);
-      for (const result of item.results ?? []) {
-        addSource(searchResultSource(result));
+      const searchResults = parseOrThrow(searchResultsItemSchema, item);
+      collectQueries(searchResults.queries);
+      for (const result of searchResults.results ?? []) {
+        sources.add(searchResultSource(result));
       }
     }
     if (item.type === "fetch_url_results") {
-      for (const page of item.contents ?? []) {
-        addSource(fetchedPageSource(page));
+      for (const page of parseOrThrow(fetchResultsItemSchema, item).contents ?? []) {
+        sources.add(fetchedPageSource(page));
       }
     }
   }
@@ -115,27 +103,17 @@ export async function* interpretAgentEvents(
   }
 
   for await (const raw of events) {
-    const parsed = eventSchema.safeParse(raw);
-    if (!parsed.success) {
-      throw new Error(`Unexpected event from the Perplexity API: ${z.prettifyError(parsed.error)}`);
-    }
-    const event = parsed.data;
+    const event = parseOrThrow(eventSchema, raw);
 
     switch (event.type) {
       case "response.output_text.delta": {
         if (event.delta) {
-          yield* emitTextDelta(
-            textId(event.item_id, event.output_index, event.content_index),
-            event.delta,
-          );
+          yield* textPart(texts.delta(locationOf(event), event.delta));
         }
         break;
       }
       case "response.output_text.done": {
-        yield* finishText(
-          textId(event.item_id, event.output_index, event.content_index),
-          event.text,
-        );
+        yield* textPart(texts.finish(locationOf(event), event.text));
         break;
       }
       case "response.reasoning.started": {
@@ -159,14 +137,14 @@ export async function* interpretAgentEvents(
       case "response.reasoning.search_results": {
         yield* thought(event.thought);
         for (const result of event.results ?? []) {
-          addSource(searchResultSource(result));
+          sources.add(searchResultSource(result));
         }
         break;
       }
       case "response.reasoning.fetch_url_results": {
         yield* thought(event.thought);
         for (const page of event.contents ?? []) {
-          addSource(fetchedPageSource(page));
+          sources.add(fetchedPageSource(page));
         }
         break;
       }
@@ -190,6 +168,9 @@ export async function* interpretAgentEvents(
           yield* finishItem(item, outputIndex);
         }
         usage = event.response?.usage;
+        if (event.type === "response.incomplete") {
+          incompleteReason = event.response?.incomplete_details?.reason ?? "unknown reason";
+        }
         completed = true;
         break;
       }
@@ -207,8 +188,11 @@ export async function* interpretAgentEvents(
   }
   yield {
     type: "finish",
-    sources: [...numberedSources.values(), ...unnumberedSources.values()],
-    usage: convertUsage(usage),
-    providerMetadata: convertProviderMetadata(usage, searchQueries),
+    result: {
+      sources: sources.list(),
+      usage: convertUsage(usage),
+      providerMetadata: convertProviderMetadata(usage, searchQueries),
+      ...(incompleteReason === undefined ? {} : { incompleteReason }),
+    },
   };
 }

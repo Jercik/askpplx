@@ -11,6 +11,7 @@ import {
   maskApiKey,
   setPerplexityApiKey,
 } from "./config.js";
+import { agentPresets } from "./ask-perplexity.js";
 import { formatRequiresHelpText } from "./format-requires-help-text.js";
 import type { CliOptions } from "./run-cli.js";
 import { runCli } from "./run-cli.js";
@@ -43,7 +44,7 @@ const program = new Command()
   .argument("[prompt]", "The prompt to send to Perplexity")
   .option(
     "-m, --model <model>",
-    "Perplexity Agent API preset (fast, low, medium, high, xhigh) or model ID",
+    `Perplexity Agent API preset (${agentPresets.join(", ")}) or model ID`,
     "medium",
   )
   .option("-s, --system <path>", "Path to custom system prompt file")

@@ -66,6 +66,8 @@ askpplx config --set-api-key "pplx-..."
 
 `--show-thinking` writes the model's reasoning to stdout wrapped in `<think>` and `</think>` before the answer, and includes it in the `--json` `text` field. Without it, reasoning is omitted. Models that return no reasoning print only the answer.
 
+When the API reports an incomplete response, `askpplx` still prints what it received, warns on stderr, and adds `incompleteReason` to the `--json` output.
+
 If the API reports an error mid-stream, `askpplx` prints `Error: <message>` to stderr and exits with status 1.
 
 ## Examples

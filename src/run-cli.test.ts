@@ -60,6 +60,7 @@ function textParts(chunks: string[]): MockPart[] {
 function createMockStreamResult(
   parts: MockPart[] = textParts(["Streamed ", "response"]),
   failure?: Error,
+  incompleteReason?: string,
 ) {
   const { sources, usage, providerMetadata } = createMockResult();
   return (async function* mockParts() {
@@ -67,12 +68,21 @@ function createMockStreamResult(
     if (failure) {
       throw failure;
     }
-    yield { type: "finish", sources, usage, providerMetadata };
+    yield {
+      type: "finish",
+      result: {
+        sources,
+        usage,
+        providerMetadata,
+        ...(incompleteReason === undefined ? {} : { incompleteReason }),
+      },
+    };
   })();
 }
 
-type MockCliDependencies = Omit<CliDependencies, "write"> & {
+type MockCliDependencies = Omit<CliDependencies, "write" | "warn"> & {
   write: Mock<(text: string) => void>;
+  warn: Mock<(text: string) => void>;
 };
 
 function createMockDeps(
@@ -85,6 +95,7 @@ function createMockDeps(
     loadSystemPrompt: vi.fn().mockResolvedValue(DEFAULT_SYSTEM_PROMPT),
     getApiKey: vi.fn().mockReturnValue("test-api-key"),
     write: vi.fn<(text: string) => void>(),
+    warn: vi.fn<(text: string) => void>(),
     ...overrides,
   };
 }
@@ -98,7 +109,7 @@ describe("formatResult", () => {
     expect(output).toBe("Hello world\n\nSources:\n[1] https://example.com");
   });
 
-  it("numbers each source by the search result id the answer cites and lists the rest unnumbered", () => {
+  it("numbers each source by the search result id the answer cites and lists the unnumbered ones as they come", () => {
     const result = createMockResult({
       text: "Bun is fast [web:3], Deno is secure [web:7].",
       sources: [
@@ -112,16 +123,16 @@ describe("formatResult", () => {
         {
           type: "source",
           sourceType: "url",
-          id: "fetched-page",
-          url: "https://fetched.example/page",
-          providerMetadata: { perplexity: { snippet: "fetched text" } },
+          id: "7",
+          url: "https://deno.example/security",
+          providerMetadata: { perplexity: { resultId: 7 } },
         },
         {
           type: "source",
           sourceType: "url",
-          id: "7",
-          url: "https://deno.example/security",
-          providerMetadata: { perplexity: { resultId: 7 } },
+          id: "fetched-page",
+          url: "https://fetched.example/page",
+          providerMetadata: { perplexity: { snippet: "fetched text" } },
         },
       ],
     });
@@ -300,6 +311,54 @@ describe("runCli", () => {
         ["response"],
         ["\n\nSources:\n[1] https://example.com\n"],
       ]);
+    });
+  });
+
+  describe("incomplete responses", () => {
+    it.each([
+      ["streaming", {}],
+      ["non-streaming", { stream: false }],
+    ])("warns on stderr after the answer when %s", async (_mode, modeOptions) => {
+      const deps = createMockDeps({
+        streamPerplexity: vi
+          .fn()
+          .mockReturnValue(
+            createMockStreamResult(textParts(["Cut off"]), undefined, "max_output_tokens"),
+          ),
+      });
+
+      await runCli("test prompt", { model: "fast", ...modeOptions }, deps);
+
+      expect(deps.warn.mock.calls).toStrictEqual([
+        ["Warning: the response is incomplete (max_output_tokens).\n"],
+      ]);
+      const lastWrite = Math.max(...deps.write.mock.invocationCallOrder);
+      expect(deps.warn.mock.invocationCallOrder[0]).toBeGreaterThan(lastWrite);
+    });
+
+    it("adds the reason to the JSON result", async () => {
+      const deps = createMockDeps({
+        streamPerplexity: vi
+          .fn()
+          .mockReturnValue(
+            createMockStreamResult(textParts(["Cut off"]), undefined, "max_output_tokens"),
+          ),
+      });
+
+      await runCli("test prompt", { model: "fast", json: true }, deps);
+
+      expect(JSON.parse(deps.write.mock.calls.map(([text]) => text).join(""))).toMatchObject({
+        text: "Cut off",
+        incompleteReason: "max_output_tokens",
+      });
+    });
+
+    it("does not warn when the response completes", async () => {
+      const deps = createMockDeps();
+
+      await runCli("test prompt", { model: "fast" }, deps);
+
+      expect(deps.warn).not.toHaveBeenCalled();
     });
   });
 

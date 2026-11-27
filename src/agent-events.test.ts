@@ -44,47 +44,49 @@ describe("interpretAgentEvents", () => {
       { type: "text-delta", text: "fast." },
       {
         type: "finish",
-        sources: [
-          {
-            type: "source",
-            sourceType: "url",
-            id: "3",
-            url: "https://bun.example/blog",
-            title: "Bun",
-            providerMetadata: {
-              perplexity: {
-                resultId: 3,
-                snippet: "fast",
-                date: null,
-                lastUpdated: null,
-                source: null,
+        result: {
+          sources: [
+            {
+              type: "source",
+              sourceType: "url",
+              id: "3",
+              url: "https://bun.example/blog",
+              title: "Bun",
+              providerMetadata: {
+                perplexity: {
+                  resultId: 3,
+                  snippet: "fast",
+                  date: null,
+                  lastUpdated: null,
+                  source: null,
+                },
               },
             },
+          ],
+          usage: {
+            inputTokens: 100,
+            inputTokenDetails: { noCacheTokens: 70, cacheReadTokens: 30, cacheWriteTokens: 0 },
+            outputTokens: 40,
+            outputTokenDetails: { textTokens: 30, reasoningTokens: 10 },
+            totalTokens: 140,
           },
-        ],
-        usage: {
-          inputTokens: 100,
-          inputTokenDetails: { noCacheTokens: 70, cacheReadTokens: 30, cacheWriteTokens: 0 },
-          outputTokens: 40,
-          outputTokenDetails: { textTokens: 30, reasoningTokens: 10 },
-          totalTokens: 140,
-        },
-        providerMetadata: {
-          perplexity: {
-            usage: { citationTokens: null, numSearchQueries: 2 },
-            images: null,
-            searchQueries: ["bun speed"],
-            cost: {
-              inputTokensCost: null,
-              outputTokensCost: null,
-              requestCost: null,
-              totalCost: 0.01,
-              currency: "USD",
-              cacheCreationCost: null,
-              cacheReadCost: null,
-              toolCallsCost: null,
+          providerMetadata: {
+            perplexity: {
+              usage: { citationTokens: null, numSearchQueries: 2 },
+              images: null,
+              searchQueries: ["bun speed"],
+              cost: {
+                inputTokensCost: null,
+                outputTokensCost: null,
+                requestCost: null,
+                totalCost: 0.01,
+                currency: "USD",
+                cacheCreationCost: null,
+                cacheReadCost: null,
+                toolCallsCost: null,
+              },
+              toolCalls: { web_search: { invocation: 2 } },
             },
-            toolCalls: { web_search: { invocation: 2 } },
           },
         },
       },
@@ -123,7 +125,7 @@ describe("interpretAgentEvents", () => {
       { type: "reasoning-end" },
     ]);
     expect(parts[4]).toMatchObject({
-      providerMetadata: { perplexity: { searchQueries: ["q"] } },
+      result: { providerMetadata: { perplexity: { searchQueries: ["q"] } } },
     });
   });
 
@@ -152,10 +154,152 @@ describe("interpretAgentEvents", () => {
       { type: "response.completed", response: { output: [] } },
     ]).then((parts) => parts.filter((part) => part.type === "finish"));
 
-    expect(finish).toMatchObject({ type: "finish" });
+    expect(finish?.type === "finish" ? finish.result.sources : []).toMatchObject([
+      {
+        url: "https://bun.example/blog",
+        providerMetadata: { perplexity: { resultId: 3, snippet: "fast" } },
+      },
+      { url: "https://other.example/page" },
+    ]);
+  });
+
+  it("reports why an incomplete response stopped", async () => {
+    const parts = await interpret([
+      { type: "response.output_text.delta", item_id: "m1", delta: "Cut" },
+      {
+        type: "response.incomplete",
+        response: { output: [], incomplete_details: { reason: "max_output_tokens" } },
+      },
+    ]);
+
+    expect(parts[1]).toMatchObject({
+      type: "finish",
+      result: { incompleteReason: "max_output_tokens" },
+    });
+  });
+
+  it("leaves the reason unset when the response completes", async () => {
+    const [finish] = await interpret([{ type: "response.completed", response: { output: [] } }]);
+
+    expect(finish).toHaveProperty("result");
+    expect(finish).not.toHaveProperty("result.incompleteReason");
+  });
+
+  it("keeps a numbered source for every result id even when URLs repeat", async () => {
+    const [finish] = await interpret([
+      {
+        type: "response.reasoning.search_results",
+        results: [
+          { id: 3, title: "A", url: "https://x.example/p" },
+          { id: 12, title: "A again", url: "https://x.example/p" },
+        ],
+      },
+      { type: "response.completed", response: { output: [] } },
+    ]);
+
     expect(
-      finish?.type === "finish" ? finish.sources.map((source) => source.url) : [],
-    ).toStrictEqual(["https://bun.example/blog", "https://other.example/page"]);
+      finish?.type === "finish" ? finish.result.sources.map((source) => source.id) : [],
+    ).toStrictEqual(["3", "12"]);
+  });
+
+  it("ignores output items of other types whatever fields they carry", async () => {
+    const parts = await interpret([
+      {
+        type: "response.output_item.done",
+        item: { type: "finance_results", results: [{ symbol: "A" }] },
+      },
+      { type: "response.completed", response: { output: [] } },
+    ]);
+
+    expect(parts).toMatchObject([
+      {
+        type: "finish",
+        result: { sources: [], providerMetadata: { perplexity: { searchQueries: null } } },
+      },
+    ]);
+    expect(parts).toHaveLength(1);
+  });
+
+  it("rejects a search results item whose results lack a url", async () => {
+    await expect(
+      interpret([
+        {
+          type: "response.output_item.done",
+          item: { type: "search_results", results: [{ title: "No URL" }] },
+        },
+      ]),
+    ).rejects.toThrow("Unexpected event");
+  });
+
+  it("matches a final item without an id to the deltas that carried one", async () => {
+    const parts = await interpret([
+      { type: "response.output_text.delta", item_id: "m1", output_index: 0, delta: "Hi" },
+      {
+        type: "response.completed",
+        response: { output: [{ type: "message", content: [{ type: "output_text", text: "Hi" }] }] },
+      },
+    ]);
+
+    expect(parts.filter((part) => part.type === "text-delta")).toStrictEqual([
+      { type: "text-delta", text: "Hi" },
+    ]);
+  });
+
+  it("matches a final item with an id to the deltas that carried only an output index", async () => {
+    const parts = await interpret([
+      { type: "response.output_text.delta", output_index: 0, delta: "Hi" },
+      {
+        type: "response.completed",
+        response: {
+          output: [{ type: "message", id: "m1", content: [{ type: "output_text", text: "Hi" }] }],
+        },
+      },
+    ]);
+
+    expect(parts.filter((part) => part.type === "text-delta")).toStrictEqual([
+      { type: "text-delta", text: "Hi" },
+    ]);
+  });
+
+  it("does not repeat text when one item was streamed under its index and under its id", async () => {
+    const parts = await interpret([
+      { type: "response.output_text.delta", output_index: 0, delta: "Hel" },
+      { type: "response.output_text.delta", item_id: "m1", delta: "lo" },
+      {
+        type: "response.completed",
+        response: {
+          output: [
+            { type: "message", id: "m1", content: [{ type: "output_text", text: "Hello" }] },
+          ],
+        },
+      },
+    ]);
+
+    expect(parts.filter((part) => part.type === "text-delta")).toStrictEqual([
+      { type: "text-delta", text: "Hel" },
+      { type: "text-delta", text: "lo" },
+    ]);
+  });
+
+  it("keeps the order of the streamed text when the id came before the index", async () => {
+    const parts = await interpret([
+      { type: "response.output_text.delta", item_id: "m1", delta: "Hel" },
+      { type: "response.output_text.delta", output_index: 0, delta: "lo" },
+      {
+        type: "response.completed",
+        response: {
+          output: [
+            { type: "message", id: "m1", content: [{ type: "output_text", text: "Hello world" }] },
+          ],
+        },
+      },
+    ]);
+
+    expect(parts.filter((part) => part.type === "text-delta")).toStrictEqual([
+      { type: "text-delta", text: "Hel" },
+      { type: "text-delta", text: "lo" },
+      { type: "text-delta", text: " world" },
+    ]);
   });
 
   it("rejects with the API's message when the response fails", async () => {

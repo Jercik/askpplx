@@ -1,12 +1,9 @@
 import { z } from "zod";
 
-import type {
-  PerplexityPart,
-  PerplexityProviderMetadata,
-  PerplexitySource,
-  PerplexityUsage,
-} from "./perplexity-result.js";
+import type { PerplexityFinish, PerplexityPart } from "./perplexity-result.js";
 import { interpretAgentEvents } from "./agent-events.js";
+import { describeCause } from "./describe-cause.js";
+import { fetchWithRetries } from "./fetch-with-retries.js";
 import { readServerSentEvents } from "./read-server-sent-events.js";
 
 export type SearchContextSize = "low" | "medium" | "high";
@@ -19,15 +16,13 @@ interface AskPerplexityOptions {
   searchContextSize?: SearchContextSize;
 }
 
-export interface AskPerplexityResult {
+export interface AskPerplexityResult extends PerplexityFinish {
   text: string;
-  sources: PerplexitySource[];
-  usage: PerplexityUsage;
-  providerMetadata: PerplexityProviderMetadata;
 }
 
 const agentUrl = "https://api.perplexity.ai/v1/agent";
-const presets = new Set(["fast", "low", "medium", "high", "xhigh"]);
+export const agentPresets = ["fast", "low", "medium", "high", "xhigh"] as const;
+const presets = new Set<string>(agentPresets);
 
 const errorBodySchema = z.looseObject({
   error: z.union([z.string(), z.looseObject({ message: z.string().nullish() })]).optional(),
@@ -35,18 +30,10 @@ const errorBodySchema = z.looseObject({
   message: z.string().optional(),
 });
 
-async function describeFailure(response: Response): Promise<string> {
-  const fallback = `${String(response.status)} ${response.statusText}`.trim();
-  const text = await response.text();
-  let json: unknown;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    return text.trim() === "" ? fallback : `${fallback}: ${text.trim()}`;
-  }
+function extractMessage(json: unknown): string | undefined {
   const body = errorBodySchema.safeParse(json);
   if (!body.success) {
-    return fallback;
+    return undefined;
   }
   const { error, detail, message } = body.data;
   if (typeof error === "string") {
@@ -61,13 +48,39 @@ async function describeFailure(response: Response): Promise<string> {
   if (Array.isArray(detail)) {
     return detail.map((entry) => entry.msg).join(", ");
   }
-  return message ?? fallback;
+  return message;
+}
+
+async function describeFailure(response: Response): Promise<string> {
+  const status = `${String(response.status)} ${response.statusText}`.trim();
+  const rawText = await response.text();
+  const text = rawText.trim();
+  let message: string | undefined;
+  try {
+    message = extractMessage(JSON.parse(text));
+  } catch {
+    message = undefined;
+  }
+  if (message !== undefined) {
+    return message;
+  }
+  return text === "" ? status : `${status}: ${text}`;
+}
+
+async function* readBody(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  try {
+    yield* readServerSentEvents(body);
+  } catch (error) {
+    throw new Error(`The connection to the Perplexity API failed: ${describeCause(error)}`, {
+      cause: error,
+    });
+  }
 }
 
 export async function* streamPerplexity(
   options: AskPerplexityOptions,
 ): AsyncGenerator<PerplexityPart> {
-  const response = await fetch(agentUrl, {
+  const response = await fetchWithRetries(agentUrl, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -92,7 +105,8 @@ export async function* streamPerplexity(
   });
 
   if (!response.ok) {
-    throw new Error(await describeFailure(response));
+    const failure = await describeFailure(response);
+    throw new Error(failure);
   }
   const { body } = response;
   if (!body) {
@@ -100,7 +114,7 @@ export async function* streamPerplexity(
   }
 
   const events = (async function* parsedEvents() {
-    for await (const data of readServerSentEvents(body)) {
+    for await (const data of readBody(body)) {
       if (data !== "[DONE]") {
         yield JSON.parse(data);
       }

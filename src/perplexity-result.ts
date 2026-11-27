@@ -1,12 +1,20 @@
 import type { FetchedPage, SearchResult, Usage } from "./agent-event-schema.js";
 
+interface PerplexitySourceMetadata {
+  resultId?: number | null;
+  snippet?: string | null;
+  date?: string | null;
+  lastUpdated?: string | null;
+  source?: string | null;
+}
+
 export interface PerplexitySource {
   type: "source";
   sourceType: "url";
   id: string;
   url: string;
   title?: string;
-  providerMetadata?: { perplexity: Record<string, unknown> };
+  providerMetadata?: { perplexity: PerplexitySourceMetadata };
 }
 
 export interface PerplexityUsage {
@@ -31,17 +39,24 @@ export interface PerplexityProviderMetadata {
   };
 }
 
+export interface PerplexityFinish {
+  sources: PerplexitySource[];
+  usage: PerplexityUsage;
+  providerMetadata: PerplexityProviderMetadata;
+  incompleteReason?: string;
+}
+
 export type PerplexityPart =
   | { type: "text-delta"; text: string }
   | { type: "reasoning-start" }
   | { type: "reasoning-delta"; text: string }
   | { type: "reasoning-end" }
-  | {
-      type: "finish";
-      sources: PerplexitySource[];
-      usage: PerplexityUsage;
-      providerMetadata: PerplexityProviderMetadata;
-    };
+  | { type: "finish"; result: PerplexityFinish };
+
+export function citationNumber(source: PerplexitySource): number | undefined {
+  const resultId = source.providerMetadata?.perplexity.resultId;
+  return typeof resultId === "number" ? resultId : undefined;
+}
 
 export function searchResultSource(result: SearchResult): PerplexitySource {
   return {

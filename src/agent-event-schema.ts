@@ -16,9 +16,9 @@ const fetchedPageSchema = z.looseObject({
   snippet: z.string().optional(),
 });
 
-const outputItemSchema = z.looseObject({
-  type: z.string(),
-  id: z.string().nullish(),
+const outputItemSchema = z.looseObject({ type: z.string(), id: z.string().nullish() });
+
+export const messageItemSchema = z.looseObject({
   content: z
     .array(
       z.looseObject({
@@ -30,8 +30,14 @@ const outputItemSchema = z.looseObject({
       }),
     )
     .nullish(),
+});
+
+export const searchResultsItemSchema = z.looseObject({
   queries: z.array(z.string()).nullish(),
   results: z.array(searchResultSchema).nullish(),
+});
+
+export const fetchResultsItemSchema = z.looseObject({
   contents: z.array(fetchedPageSchema).nullish(),
 });
 
@@ -69,6 +75,7 @@ export const eventSchema = z.looseObject({
     .looseObject({
       output: z.array(outputItemSchema),
       usage: usageSchema.nullish(),
+      incomplete_details: z.looseObject({ reason: z.string() }).nullish(),
     })
     .nullish(),
   item: outputItemSchema.nullish(),

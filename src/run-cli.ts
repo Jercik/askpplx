@@ -19,6 +19,7 @@ export interface CliDependencies {
   loadSystemPrompt: typeof loadSystemPrompt;
   getApiKey: () => string | undefined;
   write: (text: string) => void;
+  warn: (text: string) => void;
 }
 
 const defaultDependencies: CliDependencies = {
@@ -27,6 +28,9 @@ const defaultDependencies: CliDependencies = {
   getApiKey: getPerplexityApiKey,
   write: (text) => {
     process.stdout.write(text);
+  },
+  warn: (text) => {
+    process.stderr.write(text);
   },
 };
 
@@ -42,6 +46,9 @@ export function formatResult(result: AskPerplexityResult, options: FormatOptions
         sources: result.sources,
         usage: result.usage,
         providerMetadata: result.providerMetadata,
+        ...(result.incompleteReason === undefined
+          ? {}
+          : { incompleteReason: result.incompleteReason }),
       },
       undefined,
       2,
@@ -78,13 +85,23 @@ export async function runCli(
 
   const useStreaming = options.stream !== false && !options.json;
 
+  let incompleteReason: string | undefined;
   if (useStreaming) {
-    await handleStreamingOutput(parts, { showThinking: options.showThinking ?? false }, deps);
+    ({ incompleteReason } = await handleStreamingOutput(
+      parts,
+      { showThinking: options.showThinking ?? false },
+      deps,
+    ));
   } else {
     const result = await collectStreamToResult(parts, {
       showThinking: options.showThinking ?? false,
     });
 
     deps.write(`${formatResult(result, { json: options.json ?? false })}\n`);
+    incompleteReason = result.incompleteReason;
+  }
+
+  if (incompleteReason !== undefined) {
+    deps.warn(`Warning: the response is incomplete (${incompleteReason}).\n`);
   }
 }
