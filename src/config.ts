@@ -1,28 +1,49 @@
-import Conf from "conf";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
 
-import packageJson from "../package.json" with { type: "json" };
+import envPaths from "env-paths";
+import { z } from "zod";
 
-interface ConfigSchema {
-  perplexityApiKey: string;
+const configFileMode = 0o600;
+
+const configSchema = z.looseObject({ perplexityApiKey: z.string().optional() });
+type Config = z.infer<typeof configSchema>;
+
+export function getConfigPath(): string {
+  return path.join(envPaths("askpplx", { suffix: "" }).config, "config.json");
 }
 
-const schema = {
-  perplexityApiKey: {
-    type: "string" as const,
-  },
-} as const;
+function readConfig(): Config {
+  const configPath = getConfigPath();
+  let text: string;
+  try {
+    text = readFileSync(configPath, "utf8");
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      return {};
+    }
+    throw error;
+  }
 
-let configInstance: Conf<ConfigSchema> | undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`The config file ${configPath} is not valid JSON.`);
+  }
+  const result = configSchema.safeParse(parsed);
+  if (!result.success) {
+    throw new Error(`The config file ${configPath} is invalid: ${z.prettifyError(result.error)}`);
+  }
+  return result.data;
+}
 
-function getConfig(): Conf<ConfigSchema> {
-  configInstance ??= new Conf<ConfigSchema>({
-    projectName: "askpplx",
-    projectVersion: packageJson.version,
-    projectSuffix: "",
-    configFileMode: 0o600,
-    schema,
-  });
-  return configInstance;
+function writeConfig(config: Config): void {
+  const configPath = getConfigPath();
+  mkdirSync(path.dirname(configPath), { recursive: true });
+  const temporaryPath = `${configPath}.${String(process.pid)}.tmp`;
+  writeFileSync(temporaryPath, JSON.stringify(config, undefined, "\t"), { mode: configFileMode });
+  renameSync(temporaryPath, configPath);
 }
 
 /**
@@ -34,22 +55,18 @@ export function getPerplexityApiKey(): string | undefined {
 }
 
 export function getStoredPerplexityApiKey(): string | undefined {
-  return getConfig().get("perplexityApiKey");
+  return readConfig().perplexityApiKey;
 }
 
 /** Store API key in persistent config. */
 export function setPerplexityApiKey(apiKey: string): void {
-  getConfig().set("perplexityApiKey", apiKey);
+  writeConfig({ ...readConfig(), perplexityApiKey: apiKey });
 }
 
 /** Remove stored API key from config. */
 export function clearPerplexityApiKey(): void {
-  getConfig().delete("perplexityApiKey");
-}
-
-/** Get path to config file. */
-export function getConfigPath(): string {
-  return getConfig().path;
+  const { perplexityApiKey: _removed, ...remaining } = readConfig();
+  writeConfig(remaining);
 }
 
 /**

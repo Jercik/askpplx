@@ -19,6 +19,7 @@ function runWithFreshHome(script: string, env: NodeJS.ProcessEnv = {}): string {
   homeDirectory = mkdtempSync(path.join(tmpdir(), "askpplx-home-"));
   return execFileSync(process.execPath, ["--input-type=module", "-e", script], {
     encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
     env: {
       ...process.env,
       ...env,
@@ -61,4 +62,58 @@ test("clearing the API key leaves no stored key", () => {
   `);
 
   expect(storedKey).toBe("undefined");
+});
+
+test("reports no stored key when no config file exists", () => {
+  const storedKey = runWithFreshHome(`
+    const { getPerplexityApiKey } = await import(${JSON.stringify(configModuleUrl)});
+    process.stdout.write(String(getPerplexityApiKey()));
+  `);
+
+  expect(storedKey).toBe("undefined");
+});
+
+test("reads a key from a config file written by an earlier version", () => {
+  const storedKey = runWithFreshHome(`
+    import { mkdirSync, writeFileSync } from "node:fs";
+    import path from "node:path";
+    const { getPerplexityApiKey, getConfigPath } = await import(${JSON.stringify(configModuleUrl)});
+    mkdirSync(path.dirname(getConfigPath()), { recursive: true });
+    writeFileSync(getConfigPath(), '{\\n\\t"perplexityApiKey": "pplx-old-key-0123456789"\\n}');
+    process.stdout.write(getPerplexityApiKey());
+  `);
+
+  expect(storedKey).toBe("pplx-old-key-0123456789");
+});
+
+test("reports a config file that is not JSON without quoting its content", () => {
+  expect(() =>
+    runWithFreshHome(`
+      import { mkdirSync, writeFileSync } from "node:fs";
+      import path from "node:path";
+      const { getStoredPerplexityApiKey, getConfigPath } = await import(${JSON.stringify(configModuleUrl)});
+      mkdirSync(path.dirname(getConfigPath()), { recursive: true });
+      writeFileSync(getConfigPath(), "pplx-secret");
+      getStoredPerplexityApiKey();
+    `),
+  ).toThrow(/is not valid JSON\./u);
+});
+
+test("keeps other keys in the file when storing and clearing the API key", () => {
+  const stored = runWithFreshHome(`
+    import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+    import path from "node:path";
+    const { setPerplexityApiKey, clearPerplexityApiKey, getConfigPath } = await import(${JSON.stringify(configModuleUrl)});
+    mkdirSync(path.dirname(getConfigPath()), { recursive: true });
+    writeFileSync(getConfigPath(), JSON.stringify({ other: 1 }));
+    setPerplexityApiKey("pplx-stored-key-0123456789");
+    const afterSet = readFileSync(getConfigPath(), "utf8");
+    clearPerplexityApiKey();
+    process.stdout.write(JSON.stringify([afterSet, readFileSync(getConfigPath(), "utf8")]));
+  `);
+
+  expect(JSON.parse(stored)).toStrictEqual([
+    '{\n\t"other": 1,\n\t"perplexityApiKey": "pplx-stored-key-0123456789"\n}',
+    '{\n\t"other": 1\n}',
+  ]);
 });
