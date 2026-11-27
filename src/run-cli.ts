@@ -68,7 +68,7 @@ export async function runCli(
 
   const systemPrompt = options.systemText ?? (await deps.loadSystemPrompt(options.system));
 
-  const stream = deps.streamPerplexity({
+  const parts = deps.streamPerplexity({
     apiKey,
     model: options.model,
     prompt,
@@ -79,9 +79,9 @@ export async function runCli(
   const useStreaming = options.stream !== false && !options.json;
 
   if (useStreaming) {
-    await handleStreamingOutput(stream, { showThinking: options.showThinking ?? false }, deps);
+    await handleStreamingOutput(parts, { showThinking: options.showThinking ?? false }, deps);
   } else {
-    const result = await collectStreamToResult(stream, {
+    const result = await collectStreamToResult(parts, {
       showThinking: options.showThinking ?? false,
     });
 

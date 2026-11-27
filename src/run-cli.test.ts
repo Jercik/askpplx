@@ -5,7 +5,7 @@ import type { AskPerplexityResult } from "./ask-perplexity.js";
 import type { CliDependencies } from "./run-cli.js";
 import { formatResult, runCli } from "./run-cli.js";
 
-// Mock config module to avoid side effects (Conf instantiation)
+// Mock config module so no test can read the real stored configuration
 vi.mock("./config.js", () => ({
   getPerplexityApiKey: vi.fn(),
 }));
@@ -28,15 +28,8 @@ function createMockResult(overrides: Partial<AskPerplexityResult> = {}): AskPerp
       inputTokens: 10,
       outputTokens: 20,
       totalTokens: 30,
-      inputTokenDetails: {
-        noCacheTokens: undefined,
-        cacheReadTokens: undefined,
-        cacheWriteTokens: undefined,
-      },
-      outputTokenDetails: {
-        textTokens: undefined,
-        reasoningTokens: undefined,
-      },
+      inputTokenDetails: {},
+      outputTokenDetails: {},
     },
     providerMetadata: {
       perplexity: {
@@ -45,6 +38,9 @@ function createMockResult(overrides: Partial<AskPerplexityResult> = {}): AskPerp
           citationTokens: 5,
           numSearchQueries: 1,
         },
+        searchQueries: null,
+        cost: null,
+        toolCalls: null,
       },
     },
     ...overrides,
@@ -55,25 +51,24 @@ type MockPart =
   | { type: "text-delta"; text: string }
   | { type: "reasoning-start" }
   | { type: "reasoning-delta"; text: string }
-  | { type: "reasoning-end" }
-  | { type: "error"; error: unknown };
+  | { type: "reasoning-end" };
 
 function textParts(chunks: string[]): MockPart[] {
   return chunks.map((text) => ({ type: "text-delta", text }));
 }
 
-function createMockStreamResult(parts: MockPart[] = textParts(["Streamed ", "response"])) {
-  const mockResult = createMockResult();
-  return {
-    stream: {
-      *[Symbol.asyncIterator]() {
-        yield* parts;
-      },
-    },
-    sources: Promise.resolve(mockResult.sources),
-    usage: Promise.resolve(mockResult.usage),
-    finalStep: Promise.resolve({ providerMetadata: mockResult.providerMetadata }),
-  };
+function createMockStreamResult(
+  parts: MockPart[] = textParts(["Streamed ", "response"]),
+  failure?: Error,
+) {
+  const { sources, usage, providerMetadata } = createMockResult();
+  return (async function* mockParts() {
+    yield* parts;
+    if (failure) {
+      throw failure;
+    }
+    yield { type: "finish", sources, usage, providerMetadata };
+  })();
 }
 
 type MockCliDependencies = Omit<CliDependencies, "write"> & {
@@ -179,6 +174,9 @@ describe("formatResult", () => {
             citationTokens: 5,
             numSearchQueries: 1,
           },
+          searchQueries: null,
+          cost: null,
+          toolCalls: null,
         },
       },
     });
@@ -282,9 +280,7 @@ describe("runCli", () => {
       const deps = createMockDeps({
         streamPerplexity: vi
           .fn()
-          .mockReturnValue(
-            createMockStreamResult([{ type: "error", error: new Error("upstream failed") }]),
-          ),
+          .mockReturnValue(createMockStreamResult([], new Error("upstream failed"))),
       });
 
       await expect(runCli("test prompt", { model: "fast" }, deps)).rejects.toThrow(

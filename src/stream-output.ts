@@ -1,10 +1,11 @@
-import type { AskPerplexityResult, StreamPerplexityResult } from "./ask-perplexity.js";
+import type { PerplexityPart, PerplexitySource } from "./perplexity-result.js";
+import type { AskPerplexityResult } from "./ask-perplexity.js";
 
 interface StreamDependencies {
   write: (text: string) => void;
 }
 
-export function formatSources(sources: AskPerplexityResult["sources"]): string {
+export function formatSources(sources: PerplexitySource[]): string {
   if (sources.length === 0) {
     return "";
   }
@@ -33,52 +34,57 @@ export function formatSources(sources: AskPerplexityResult["sources"]): string {
   return `\n\nSources:\n${lines.join("\n")}`;
 }
 
+type Finish = Extract<PerplexityPart, { type: "finish" }>;
+
 async function* answerChunks(
-  stream: StreamPerplexityResult,
+  parts: AsyncIterable<PerplexityPart>,
   showThinking: boolean,
-): AsyncGenerator<string> {
-  for await (const part of stream.stream) {
+): AsyncGenerator<string, Finish> {
+  for await (const part of parts) {
     if (part.type === "text-delta") {
       yield part.text;
-    } else if (part.type === "reasoning-start" && showThinking) {
-      yield "<think>";
-    } else if (part.type === "reasoning-delta" && showThinking) {
-      yield part.text;
-    } else if (part.type === "reasoning-end" && showThinking) {
-      yield "</think>";
-    } else if (part.type === "error") {
-      throw part.error instanceof Error ? part.error : new Error(String(part.error));
+    } else if (part.type === "finish") {
+      return part;
+    } else if (showThinking) {
+      if (part.type === "reasoning-start") {
+        yield "<think>";
+      } else if (part.type === "reasoning-delta") {
+        yield part.text;
+      } else {
+        yield "</think>";
+      }
     }
   }
+  throw new Error("The Perplexity stream ended without a final result");
 }
 
 export async function handleStreamingOutput(
-  stream: StreamPerplexityResult,
+  parts: AsyncIterable<PerplexityPart>,
   options: { showThinking: boolean },
   deps: StreamDependencies,
 ): Promise<void> {
-  for await (const chunk of answerChunks(stream, options.showThinking)) {
-    deps.write(chunk);
+  const chunks = answerChunks(parts, options.showThinking);
+  let next = await chunks.next();
+  while (!next.done) {
+    deps.write(next.value);
+    next = await chunks.next();
   }
 
-  deps.write(`${formatSources(await stream.sources)}\n`);
+  deps.write(`${formatSources(next.value.sources)}\n`);
 }
 
 export async function collectStreamToResult(
-  stream: StreamPerplexityResult,
+  parts: AsyncIterable<PerplexityPart>,
   options: { showThinking: boolean },
 ): Promise<AskPerplexityResult> {
+  const chunks = answerChunks(parts, options.showThinking);
   let text = "";
-  for await (const chunk of answerChunks(stream, options.showThinking)) {
-    text += chunk;
+  let next = await chunks.next();
+  while (!next.done) {
+    text += next.value;
+    next = await chunks.next();
   }
 
-  const [sources, usage, finalStep] = await Promise.all([
-    stream.sources,
-    stream.usage,
-    stream.finalStep,
-  ]);
-  const { providerMetadata } = finalStep;
-
+  const { sources, usage, providerMetadata } = next.value;
   return { text, sources, usage, providerMetadata };
 }

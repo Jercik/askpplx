@@ -47,9 +47,7 @@
     "validate:packed-packages": "node scripts/validate-packed-packages.ts --packer npm"
   },
   "dependencies": {
-    "@ai-sdk/perplexity": "^5.0.37",
     "@commander-js/extra-typings": "^15.1.0",
-    "ai": "^7.0.181",
     "commander": "^15.1.0",
     "env-paths": "^4.0.0",
     "zod": "^4.6.7"
