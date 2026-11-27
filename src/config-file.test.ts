@@ -117,3 +117,30 @@ test("keeps other keys in the file when storing and clearing the API key", () =>
     '{\n\t"other": 1\n}',
   ]);
 });
+
+test.each([
+  ["a set variable", "pplx-env-key-0123456789"],
+  ["an empty variable", ""],
+])("%s wins over the stored API key", (_description, envKey) => {
+  const key = runWithFreshHome(
+    `
+    const { setPerplexityApiKey, getPerplexityApiKey } = await import(${JSON.stringify(configModuleUrl)});
+    setPerplexityApiKey("pplx-stored-key-0123456789");
+    process.stdout.write(getPerplexityApiKey());
+  `,
+    { PERPLEXITY_API_KEY: envKey },
+  );
+
+  expect(key).toBe(envKey);
+});
+
+test("falls back to the stored API key when the variable is not set", () => {
+  const key = runWithFreshHome(`
+    delete process.env.PERPLEXITY_API_KEY;
+    const { setPerplexityApiKey, getPerplexityApiKey } = await import(${JSON.stringify(configModuleUrl)});
+    setPerplexityApiKey("pplx-stored-key-0123456789");
+    process.stdout.write(getPerplexityApiKey());
+  `);
+
+  expect(key).toBe("pplx-stored-key-0123456789");
+});
