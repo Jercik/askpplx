@@ -10,10 +10,3 @@ minimumReleaseAgeExclude:
   - "@j4k/*"
   - "@j4k-oss/*"
 catalog: {}
-packageExtensions:
-  "@ai-sdk/provider":
-    dependencies:
-      "@types/json-schema": "^7.0.15"
-  semantic-release:
-    dependencies:
-      "@types/signale": ^1.4.7
