@@ -1,24 +1,26 @@
+import { normalizeLineEndings } from "./normalize-line-endings.js";
+
 export async function* readServerSentEvents(
   body: ReadableStream<Uint8Array>,
 ): AsyncGenerator<string> {
-  const decoder = new TextDecoder();
   let buffered = "";
-  let previousEndedWithCR = false;
-  for await (const bytes of body) {
-    const chunk = decoder.decode(bytes, { stream: true });
-    if (chunk.length === 0) {
-      continue;
-    }
-    const text = previousEndedWithCR && chunk.startsWith("\n") ? chunk.slice(1) : chunk;
-    previousEndedWithCR = chunk.endsWith("\r");
-    buffered += text.replaceAll(/\r\n?/gu, "\n");
+  for await (const text of normalizeLineEndings(decodeText(body))) {
+    buffered += text;
     const events = buffered.split("\n\n");
     buffered = events.pop() ?? "";
     for (const event of events) {
       yield* dataOf(event);
     }
   }
-  yield* dataOf(buffered + decoder.decode());
+  yield* dataOf(buffered);
+}
+
+async function* decodeText(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const decoder = new TextDecoder();
+  for await (const bytes of body) {
+    yield decoder.decode(bytes, { stream: true });
+  }
+  yield decoder.decode();
 }
 
 function* dataOf(event: string): Generator<string> {
