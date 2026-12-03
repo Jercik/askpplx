@@ -61,40 +61,34 @@ const program = new Command()
   .addHelpText("before", () => `${formatRequiresHelpText(getPerplexityApiKey())}\n`)
   .addHelpText("after", usageExamples)
   .action(async (prompt, options) => {
-    try {
-      const effectivePrompt = await resolveCliPrompt(prompt, async () => {
-        if (process.stdin.isTTY) {
-          return undefined;
-        }
-        process.stdin.setEncoding("utf8");
-        return collectStdinText(process.stdin as AsyncIterable<string>);
-      });
-      if (!effectivePrompt) {
-        program.error(
-          "Missing prompt.\n" +
-            'Usage: askpplx <prompt> OR cat <file> | askpplx -S "Summarize this article"\n' +
-            "(Note: use -S to provide an instruction with stdin input)",
-          { exitCode: 1 },
-        );
-        return;
+    const effectivePrompt = await resolveCliPrompt(prompt, async () => {
+      if (process.stdin.isTTY) {
+        return undefined;
       }
-
-      const cliOptions: CliOptions = {
-        model: options.model,
-        json: Boolean(options.json),
-        system: options.system,
-        systemText: options.systemText,
-        context: options.context,
-        showThinking: Boolean(options.showThinking),
-        stream: options.stream && options.streaming,
-      };
-
-      await runCli(effectivePrompt, cliOptions);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "An unexpected error occurred";
-      console.error(`Error: ${message}`);
-      process.exitCode = 1;
+      process.stdin.setEncoding("utf8");
+      return collectStdinText(process.stdin as AsyncIterable<string>);
+    });
+    if (!effectivePrompt) {
+      program.error(
+        "Missing prompt.\n" +
+          'Usage: askpplx <prompt> OR cat <file> | askpplx -S "Summarize this article"\n' +
+          "(Note: use -S to provide an instruction with stdin input)",
+        { exitCode: 1 },
+      );
+      return;
     }
+
+    const cliOptions: CliOptions = {
+      model: options.model,
+      json: Boolean(options.json),
+      system: options.system,
+      systemText: options.systemText,
+      context: options.context,
+      showThinking: Boolean(options.showThinking),
+      stream: options.stream && options.streaming,
+    };
+
+    await runCli(effectivePrompt, cliOptions);
   });
 
 const configCommand = program
@@ -111,27 +105,27 @@ const configCommand = program
       clearApiKey?: boolean;
       path?: boolean;
     }) => {
-      try {
-        if (options.setApiKey) {
-          setPerplexityApiKey(options.setApiKey);
-          console.error("API key stored successfully.");
-        } else if (options.showApiKey) {
-          const masked = maskApiKey(getStoredPerplexityApiKey());
-          console.log(masked ? `API key: ${masked}` : "No API key stored.");
-        } else if (options.clearApiKey) {
-          clearPerplexityApiKey();
-          console.error("API key cleared.");
-        } else if (options.path) {
-          console.log(getConfigPath());
-        } else {
-          configCommand.help({ error: true });
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "An unexpected error occurred";
-        console.error(`Error: ${message}`);
-        process.exitCode = 1;
+      if (options.setApiKey) {
+        setPerplexityApiKey(options.setApiKey);
+        console.error("API key stored successfully.");
+      } else if (options.showApiKey) {
+        const masked = maskApiKey(getStoredPerplexityApiKey());
+        console.log(masked ? `API key: ${masked}` : "No API key stored.");
+      } else if (options.clearApiKey) {
+        clearPerplexityApiKey();
+        console.error("API key cleared.");
+      } else if (options.path) {
+        console.log(getConfigPath());
+      } else {
+        configCommand.help({ error: true });
       }
     },
   );
 
-await program.parseAsync();
+try {
+  await program.parseAsync();
+} catch (error) {
+  const message = error instanceof Error ? error.message : "An unexpected error occurred";
+  console.error(`Error: ${message}`);
+  process.exitCode = 1;
+}
