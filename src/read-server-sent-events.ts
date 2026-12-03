@@ -3,9 +3,16 @@ export async function* readServerSentEvents(
 ): AsyncGenerator<string> {
   const decoder = new TextDecoder();
   let buffered = "";
+  let previousEndedWithCR = false;
   for await (const bytes of body) {
-    buffered += decoder.decode(bytes, { stream: true });
-    const events = buffered.split(/\r?\n\r?\n/u);
+    const chunk = decoder.decode(bytes, { stream: true });
+    if (chunk.length === 0) {
+      continue;
+    }
+    const text = previousEndedWithCR && chunk.startsWith("\n") ? chunk.slice(1) : chunk;
+    previousEndedWithCR = chunk.endsWith("\r");
+    buffered += text.replaceAll(/\r\n?/gu, "\n");
+    const events = buffered.split("\n\n");
     buffered = events.pop() ?? "";
     for (const event of events) {
       yield* dataOf(event);
@@ -16,7 +23,7 @@ export async function* readServerSentEvents(
 
 function* dataOf(event: string): Generator<string> {
   const lines = event
-    .split(/\r?\n/u)
+    .split("\n")
     .filter((line) => line.startsWith("data:"))
     .map((line) => line.slice("data:".length).replace(/^ /u, ""));
   if (lines.length > 0) {

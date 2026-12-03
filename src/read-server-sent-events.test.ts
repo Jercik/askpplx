@@ -52,3 +52,8 @@ test("joins the lines of a multi-line data field", async () => {
     "first\nsecond",
   ]);
 });
+
+test("separates CR-only events and treats a CRLF split across chunks as one line ending", async () => {
+  const events = await collect(bodyOf("data: first\r\rdata: sec\r", "\n", "data: ond\r\r"));
+  expect(events).toStrictEqual(["first", "sec\nond"]);
+});
