@@ -62,7 +62,7 @@ askpplx config --set-api-key "pplx-..."
 
 ## Models
 
-`askpplx` uses Perplexity's Agent API. `-m, --model` takes a preset (`fast`, `low`, `medium`, `high`, `xhigh`; default `medium`) or an Agent API model ID such as `perplexity/sonar`. Sonar model IDs such as `sonar-reasoning-pro` are no longer accepted.
+`askpplx` uses Perplexity's Agent API. Use `-m, --model` to choose a preset or pass an Agent API model ID such as `perplexity/sonar`. Run `askpplx --help` to see the presets and default for your installed version. Sonar model IDs such as `sonar-reasoning-pro` are no longer accepted.
 
 `--show-thinking` writes the model's reasoning to stdout wrapped in `<think>` and `</think>` before the answer, and includes it in the `--json` `text` field. Without it, reasoning is omitted. Models that return no reasoning print only the answer.
 
