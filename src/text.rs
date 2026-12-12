@@ -37,7 +37,7 @@ pub struct TextItem {
 
 pub enum Update {
     Delta(String),
-    Snapshot(Option<String>),
+    Snapshot(String),
 }
 
 enum Piece {
@@ -47,7 +47,7 @@ enum Piece {
 
 pub struct Transcript<F> {
     aliases: HashMap<Index, String>,
-    parts: HashMap<(Identity, Index), Segment>,
+    parts: HashMap<Identity, HashMap<Index, Segment>>,
     order: usize,
     pending: VecDeque<Piece>,
     emit: F,
@@ -65,12 +65,7 @@ impl<F: FnMut(&str) -> Result<(), String>> Transcript<F> {
     }
 
     fn enqueue(&mut self, item: TextItem) {
-        self.identify(&item);
-        let identity = match (item.id, item.index) {
-            (Some(id), _) => Identity::Item(id),
-            (None, Some(index)) => Identity::Index(index),
-            (None, None) => Identity::Unnamed,
-        };
+        let identity = self.register_item(item.id, item.index);
         for (content, update) in item.updates {
             self.pending
                 .push_back(Piece::Text(identity.clone(), content, update));
@@ -111,69 +106,68 @@ impl<F: FnMut(&str) -> Result<(), String>> Transcript<F> {
         Ok(())
     }
 
-    fn unresolved(&self, key: &Identity) -> bool {
-        match key {
-            Identity::Index(index) => !self.aliases.contains_key(index),
-            Identity::Item(id) => !self.aliases.values().any(|known| known == id),
-            Identity::Unnamed => false,
+    fn register_item(&mut self, id: Option<String>, index: Option<Index>) -> Identity {
+        let Some(index) = index else {
+            return id.map(Identity::Item).unwrap_or(Identity::Unnamed);
+        };
+        if let Some(known) = self.aliases.get(&index) {
+            return Identity::Item(id.unwrap_or_else(|| known.clone()));
+        }
+        let indexed = Identity::Index(index.clone());
+        let Some(id) = id else {
+            return indexed;
+        };
+        self.aliases.insert(index, id.clone());
+        let named = Identity::Item(id);
+        self.merge_indexed_text(indexed, &named);
+        named
+    }
+
+    fn merge_indexed_text(&mut self, indexed: Identity, named: &Identity) {
+        for piece in &mut self.pending {
+            if let Piece::Text(key, _, _) = piece
+                && *key == indexed
+            {
+                *key = named.clone();
+            }
+        }
+        if let Some(parts) = self.parts.remove(&indexed) {
+            let message = self.parts.entry(named.clone()).or_default();
+            for (content, from) in parts {
+                let target = message.entry(content).or_default();
+                target.chunks.extend(from.chunks);
+                target.chunks.sort_unstable_by_key(|(order, _)| *order);
+                target.done |= from.done;
+            }
         }
     }
 
     fn ambiguous(&self, key: &Identity, content: &Index, update: &Update) -> bool {
-        if !self.unresolved(key) {
-            return false;
-        }
-        match update {
-            Update::Snapshot(text) if text.as_deref().is_none_or(str::is_empty) => return false,
-            Update::Delta(_)
-                if self
-                    .parts
-                    .get(&(key.clone(), content.clone()))
-                    .is_some_and(|s| s.done) =>
-            {
-                return false;
+        let unlinked = |id: &String| !self.aliases.values().any(|known| known == id);
+        let mut candidates = self.parts.iter().filter_map(|(other, parts)| {
+            let id = match (key, other) {
+                (Identity::Index(_), Identity::Item(id))
+                | (Identity::Item(id), Identity::Index(_)) => id,
+                _ => return None,
+            };
+            if !unlinked(id) {
+                return None;
             }
-            _ => {}
-        }
-        self.parts.iter().any(|((other, n), segment)| {
-            n == content
-                && matches!(
-                    (key, other),
-                    (Identity::Item(_), Identity::Index(_))
-                        | (Identity::Index(_), Identity::Item(_))
-                )
-                && self.unresolved(other)
-                && match update {
-                    Update::Delta(_) => segment.done,
-                    Update::Snapshot(_) => !segment.chunks.is_empty(),
-                }
-        })
-    }
+            parts.get(content)
+        });
 
-    fn identify(&mut self, location: &TextItem) {
-        let (Some(index), Some(id)) = (&location.index, &location.id) else {
-            return;
-        };
-        if self.aliases.contains_key(index) {
-            return;
-        }
-        self.aliases.insert(index.clone(), id.clone());
-        let index_key = Identity::Index(index.clone());
-        let moved: Vec<_> = self
-            .parts
-            .keys()
-            .filter(|(k, _)| *k == index_key)
-            .cloned()
-            .collect();
-        for key in moved {
-            let from = self.parts.remove(&key).unwrap();
-            let target = self
-                .parts
-                .entry((Identity::Item(id.clone()), key.1))
-                .or_default();
-            target.chunks.extend(from.chunks);
-            target.chunks.sort_unstable_by_key(|(order, _)| *order);
-            target.done |= from.done;
+        match update {
+            Update::Snapshot(text) => {
+                !text.is_empty() && candidates.any(|part| !part.chunks.is_empty())
+            }
+            Update::Delta(_) => {
+                let closed = self
+                    .parts
+                    .get(key)
+                    .and_then(|parts| parts.get(content))
+                    .is_some_and(|part| part.done);
+                !closed && candidates.any(|part| part.done)
+            }
         }
     }
 
@@ -182,28 +176,25 @@ impl<F: FnMut(&str) -> Result<(), String>> Transcript<F> {
             Piece::Literal(text) => return (self.emit)(&text),
             Piece::Text(location, content, update) => (location, content, update),
         };
-        let identity = match location {
-            Identity::Index(index) => self
-                .aliases
-                .get(&index)
-                .cloned()
-                .map(Identity::Item)
-                .unwrap_or(Identity::Index(index)),
-            key => key,
-        };
-        let segment = self.parts.entry((identity, content)).or_default();
+        let segment = self
+            .parts
+            .entry(location)
+            .or_default()
+            .entry(content)
+            .or_default();
         let suffix = match update {
             Update::Delta(_) if segment.done => return Ok(()),
             Update::Delta(text) => text,
             Update::Snapshot(text) => {
                 segment.done = true;
-                let Some(text) = text else {
-                    return Ok(());
-                };
                 let mut rest = text.as_str();
                 for (_, chunk) in &segment.chunks {
                     let Some(next) = rest.strip_prefix(chunk) else {
-                        return Ok(());
+                        if chunk.starts_with(rest) {
+                            return Ok(());
+                        }
+                        self.pending.clear();
+                        return Err("The Perplexity API returned conflicting text for the same answer segment".into());
                     };
                     rest = next;
                 }

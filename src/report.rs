@@ -35,7 +35,7 @@ impl Source {
 pub struct Report {
     numbered: IndexMap<String, Source>,
     unnumbered: IndexMap<String, Source>,
-    pub queries: IndexSet<String>,
+    queries: IndexSet<String>,
     pub usage: Option<Usage>,
     pub incomplete: Option<String>,
 }
@@ -57,7 +57,8 @@ impl Report {
         }
     }
 
-    pub fn search(&mut self, results: Option<Vec<SearchResult>>) {
+    pub fn search(&mut self, queries: Option<Vec<String>>, results: Option<Vec<SearchResult>>) {
+        self.queries.extend(queries.unwrap_or_default());
         for result in results.into_iter().flatten() {
             let mut source = Source::new(result.url, Some(result.title));
             source.provider_metadata = Some(json!({"perplexity":{
@@ -65,7 +66,7 @@ impl Report {
                 "lastUpdated":result.last_updated,"source":result.source
             }}));
             if let Some(number) = result.id {
-                source.id = crate::json::number(&number);
+                source.id = crate::js_json::number(&number);
                 self.numbered.entry(source.id.clone()).or_insert(source);
             } else {
                 self.unnumbered.entry(source.url.clone()).or_insert(source);
@@ -134,7 +135,7 @@ impl Report {
         if let Some(reason) = &self.incomplete {
             result["incompleteReason"] = json!(reason);
         }
-        serde_json::to_string_pretty(&crate::json::Pretty(&result)).unwrap()
+        serde_json::to_string_pretty(&crate::js_json::Pretty(&result)).unwrap()
     }
 }
 

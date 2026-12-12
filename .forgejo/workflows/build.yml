@@ -20,8 +20,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       toJSON(github.event.pull_request.flow) == '0'
     runs-on: ubuntu-latest
-    # The image bakes every tool this job runs, so the job installs nothing:
-    # rustup and pip would fetch from external hosts on every run.
+    # Installing tools with rustup or pip would make each run depend on external hosts.
     container: code.j4k.dev/j4k-oss/node-rust:26-bookworm
     timeout-minutes: 30
     steps:

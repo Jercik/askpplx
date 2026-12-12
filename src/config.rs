@@ -1,5 +1,10 @@
+use indexmap::IndexMap;
 use serde::Serialize;
-use serde_json::{Map, Serializer, Value, ser::PrettyFormatter};
+use serde_json::{
+    Serializer, Value,
+    ser::PrettyFormatter,
+    value::{RawValue, to_raw_value},
+};
 use std::{env, fs, io, path::PathBuf};
 use tempfile::NamedTempFile;
 
@@ -19,53 +24,83 @@ pub fn path() -> Result<PathBuf, String> {
         .join("askpplx/config.json"))
 }
 
-fn read() -> Result<Map<String, Value>, String> {
+#[derive(Default)]
+struct Config {
+    fields: IndexMap<String, Box<RawValue>>,
+    key: Option<String>,
+}
+
+fn read() -> Result<Config, String> {
     let file = path()?;
     let bytes = match fs::read(&file) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
         Err(e) => return Err(format!("{}: {e}", file.display())),
     };
     let label = format!("The config file {}", file.display());
-    let data: Value = serde_json::from_str(&String::from_utf8_lossy(&bytes))
-        .map_err(|_| format!("{label} is not valid JSON."))?;
-    let Value::Object(map) = data else {
-        return Err(format!(
-            "{label} is invalid: {}",
-            crate::json::invalid_type("object", Some(&data), "")
-        ));
+    let invalid = || format!("{label} is not valid JSON.");
+    let input = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    let fields: IndexMap<String, Box<RawValue>> =
+        serde_json::from_str(input).map_err(|_| match serde_json::from_str::<Value>(input) {
+            Ok(data) => format!(
+                "{label} is invalid: {}",
+                crate::js_json::invalid_type("object", Some(&data), None)
+            ),
+            Err(_) => invalid(),
+        })?;
+    let key = match fields.get(KEY) {
+        None => None,
+        Some(raw) => match serde_json::from_str(raw.get()).map_err(|_| invalid())? {
+            Value::String(key) => Some(key),
+            other => {
+                return Err(format!(
+                    "{label} is invalid: {}",
+                    crate::js_json::invalid_type("string", Some(&other), Some(KEY))
+                ));
+            }
+        },
     };
-    if let Some(v) = map.get(KEY)
-        && !v.is_string()
-    {
-        return Err(format!(
-            "{label} is invalid: {}",
-            crate::json::invalid_type("string", Some(v), KEY)
-        ));
-    }
-    Ok(map)
+    Ok(Config { fields, key })
+}
+
+fn nonempty(key: Option<String>) -> Option<String> {
+    key.filter(|value| !value.is_empty())
 }
 
 pub fn stored() -> Result<Option<String>, String> {
-    Ok(read()?.get(KEY).and_then(Value::as_str).map(str::to_owned))
+    Ok(nonempty(read()?.key))
 }
 
 pub fn effective() -> Result<Option<String>, String> {
     match env::var_os("PERPLEXITY_API_KEY") {
-        Some(key) => Ok(Some(key.to_string_lossy().into_owned())),
+        Some(key) => Ok(nonempty(Some(key.to_string_lossy().into_owned()))),
         None => stored(),
     }
 }
 
+pub fn required() -> Result<String, String> {
+    effective()?.ok_or_else(|| {
+        let mut message="Perplexity API key is required\nSet it with: export PERPLEXITY_API_KEY='your-api-key'\nOr store it: askpplx config --set-api-key 'your-api-key'".to_string();
+        if env::var_os("PERPLEXITY_API_KEY").is_some() {
+            message.push_str("\nUnset PERPLEXITY_API_KEY to use a stored key.");
+        }
+        message
+    })
+}
+
 pub fn save(key: Option<String>) -> Result<(), String> {
-    let mut config = read()?;
+    let mut config = read()?.fields;
     if let Some(key) = key {
         let position = if config.contains_key(KEY) {
             0
         } else {
             config.len()
         };
-        config.shift_insert(position, KEY.into(), Value::String(key));
+        config.shift_insert(
+            position,
+            KEY.into(),
+            to_raw_value(&key).map_err(|e| e.to_string())?,
+        );
     } else {
         config.shift_remove(KEY);
     }
@@ -74,7 +109,7 @@ pub fn save(key: Option<String>) -> Result<(), String> {
     let failure = |e: io::Error| format!("{}: {e}", file.display());
     fs::create_dir_all(parent).map_err(failure)?;
     let mut temp = NamedTempFile::new_in(parent).map_err(failure)?;
-    crate::json::Pretty(&Value::Object(config))
+    config
         .serialize(&mut Serializer::with_formatter(
             &mut temp,
             PrettyFormatter::with_indent(b"\t"),
@@ -87,8 +122,7 @@ pub fn save(key: Option<String>) -> Result<(), String> {
 pub fn masked(key: Option<String>) -> Option<String> {
     let chars: Vec<_> = key?.encode_utf16().collect();
     match chars.len() {
-        0 => None,
-        1..=16 => Some("****".into()),
+        0..=16 => Some("****".into()),
         n => Some(format!(
             "{}...{}",
             String::from_utf16_lossy(&chars[..4]),

@@ -85,8 +85,8 @@ pub fn render(
     });
     let input = events(body, |data| {
         if data != "[DONE]" {
-            let value = serde_json::from_str(&data).map_err(|e| crate::json::syntax(&data, e))?;
-            answer.accept(decode(&value)?)?;
+            let value = crate::js_json::parse(&data)?;
+            answer.accept(decode(value)?)?;
         }
         Ok(())
     });

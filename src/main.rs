@@ -3,7 +3,7 @@ mod api;
 mod cli;
 mod config;
 mod event;
-mod json;
+mod js_json;
 mod report;
 mod sse;
 mod text;
@@ -19,9 +19,9 @@ fn diagnose(message: impl std::fmt::Display) {
     let _ = writeln!(io::stderr().lock(), "{message}");
 }
 
-fn stdout(text: &str) -> Result<(), String> {
+fn stdout(text: impl AsRef<[u8]>) -> Result<(), String> {
     let mut out = io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+    match out.write_all(text.as_ref()).and_then(|_| out.flush()) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => process::exit(0),
         Err(e) => Err(e.to_string()),
@@ -44,7 +44,17 @@ fn stdin_text(reader: impl Read, limit: usize) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&bytes);
     if text.len() > limit {
-        return Err("Input too large: exceeds 10MB limit".into());
+        let size = if limit.is_multiple_of(1024 * 1024) {
+            format!("{} MiB", limit / (1024 * 1024))
+        } else {
+            format!("{limit}-byte")
+        };
+        if bytes.len() <= limit {
+            return Err(format!(
+                "Input too large: exceeds {size} limit after replacing invalid UTF-8"
+            ));
+        }
+        return Err(format!("Input too large: exceeds {size} limit"));
     }
     Ok(text.into_owned())
 }
@@ -58,12 +68,13 @@ fn system_prompt(query: &Query) -> Result<String, String> {
             .trim_matches(whitespace)
             .into());
     };
+    let name = path.display();
     let bytes = fs::read(path).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => format!("System prompt file not found: {path}"),
+        io::ErrorKind::NotFound => format!("System prompt file not found: {name}"),
         io::ErrorKind::PermissionDenied => {
-            format!("Permission denied reading system prompt: {path}")
+            format!("Permission denied reading system prompt: {name}")
         }
-        _ => format!("Failed to read system prompt file: {path}"),
+        _ => format!("Failed to read system prompt file: {name}"),
     })?;
     Ok(String::from_utf8_lossy(&bytes)
         .trim_matches(whitespace)
@@ -73,11 +84,17 @@ fn system_prompt(query: &Query) -> Result<String, String> {
 fn run(action: Action) -> Result<ExitCode, String> {
     match action {
         Action::Version => stdout(concat!(env!("CARGO_PKG_VERSION"), "\n"))?,
-        Action::Help => stdout(&format!(
-            "{}\n",
-            cli::help(config::masked(config::effective()?))
-        ))?,
-        Action::ConfigHelp => stdout(&format!("{}\n", cli::CONFIG_HELP))?,
+        Action::Help => {
+            let key = match config::effective() {
+                Ok(key) => Ok(config::masked(key)),
+                Err(error) => {
+                    diagnose(format_args!("Error: {error}"));
+                    Err(())
+                }
+            };
+            stdout(format!("{}\n", cli::help(key)))?;
+        }
+        Action::ConfigHelp => stdout(format!("{}\n", cli::config_help()))?,
         Action::Set(key) => {
             config::save(Some(key))?;
             diagnose("API key stored successfully.");
@@ -86,9 +103,14 @@ fn run(action: Action) -> Result<ExitCode, String> {
             config::save(None)?;
             diagnose("API key cleared.");
         }
-        Action::Path => stdout(&format!("{}\n", config::path()?.display()))?,
+        Action::Path => {
+            use std::os::unix::ffi::OsStringExt;
+            let mut path = config::path()?.into_os_string().into_vec();
+            path.push(b'\n');
+            stdout(path)?;
+        }
         Action::Show => match config::masked(config::stored()?) {
-            Some(key) => stdout(&format!("API key: {key}\n"))?,
+            Some(key) => stdout(format!("API key: {key}\n"))?,
             None => stdout("No API key stored.\n")?,
         },
         Action::Ask(mut query) => {
@@ -104,13 +126,18 @@ fn run(action: Action) -> Result<ExitCode, String> {
                 ));
                 return Ok(ExitCode::FAILURE);
             }
-            let key = config::effective()?.filter(|k| !k.is_empty()).ok_or(
-                "Perplexity API key is required\nSet it with: export PERPLEXITY_API_KEY='your-api-key'\nOr store it: askpplx config --set-api-key 'your-api-key'",
-            )?;
-            let payload = api::request(&query, prompt, &system_prompt(&query)?);
+            let key = config::required()?;
+            let payload = api::request(
+                &query.model,
+                &query.context,
+                prompt,
+                &system_prompt(&query)?,
+            );
             let body = api::post(api::ENDPOINT, &key, &payload)?;
             if let Some(reason) =
-                sse::render(body.into_reader(), query.format, query.thinking, stdout)?
+                sse::render(body.into_reader(), query.format, query.thinking, |text| {
+                    stdout(text)
+                })?
             {
                 diagnose(format_args!(
                     "Warning: the response is incomplete ({reason})."
@@ -122,11 +149,7 @@ fn run(action: Action) -> Result<ExitCode, String> {
 }
 
 fn main() -> ExitCode {
-    match cli::parse(
-        env::args_os()
-            .skip(1)
-            .map(|arg| arg.to_string_lossy().into_owned()),
-    ) {
+    match cli::parse(env::args_os().skip(1)) {
         Err(message) => diagnose(message),
         Ok(action) => match run(action) {
             Ok(code) => return code,
@@ -147,9 +170,14 @@ mod tests {
             "Hi!"
         );
         assert_eq!(stdin_text("ż".as_bytes(), 2).unwrap(), "ż");
+        assert_eq!(stdin_text(&[0xff][..], 3).unwrap(), "�");
+        assert_eq!(
+            stdin_text(&[0xff][..], 2).unwrap_err(),
+            "Input too large: exceeds 2-byte limit after replacing invalid UTF-8"
+        );
         assert_eq!(
             stdin_text("ż!".as_bytes(), 2).unwrap_err(),
-            "Input too large: exceeds 10MB limit"
+            "Input too large: exceeds 2-byte limit"
         );
     }
 

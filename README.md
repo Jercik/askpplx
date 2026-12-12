@@ -15,6 +15,8 @@ Source: https://code.j4k.dev/j4k-oss/askpplx. github.com/Jercik/askpplx is a rea
 
 Download the archive for your platform from [Releases](https://code.j4k.dev/j4k-oss/askpplx/releases) and extract `askpplx` to a directory on your `PATH`. The binaries run on Apple Silicon Macs and on Linux with glibc (x86-64 or arm64). They don't need Node.js.
 
+On Linux, compare the hash from `sha256sum <archive>` with the matching line in `sha256sums.txt`. The manifest lists each archive under a subdirectory, so `sha256sum -c` won't find archives downloaded alongside it.
+
 To build from source, install Rust, check out the release you want, and run:
 
 ```sh
@@ -23,16 +25,19 @@ cargo install --locked --path .
 
 ### Homebrew
 
-On an Apple Silicon Mac, remove any global npm installation first so you don't have two copies on your `PATH`.
+The [Homebrew formula](https://code.j4k.dev/j4k-oss/homebrew-tools) requires an Apple Silicon Mac running macOS 15 or later. It updates separately after each binary release.
+
+Before switching to Homebrew, remove any global npm installation so you don't have two copies on your `PATH`.
 
 ```sh
 brew tap j4k-oss/tools https://code.j4k.dev/j4k-oss/homebrew-tools.git
+brew trust --formula j4k-oss/tools/askpplx
 brew install j4k-oss/tools/askpplx
 ```
 
 ### npm
 
-You can also install `askpplx` as `@j4k-oss/askpplx` on the `code.j4k.dev` registry, which reads anonymously. The unscoped `askpplx` on npmjs.org is deprecated and gets no updates.
+[npm-tools](https://code.j4k.dev/j4k-oss/npm-tools) publishes the release binaries separately as `@j4k-oss/askpplx`. Check `askpplx --version` after installing: versions before 3 still need Node.js. The unscoped `askpplx` on npmjs.org is deprecated and gets no updates.
 
 Without a registry mapping, `npm` looks on npmjs.org, finds nothing, and fails with a 404, so map the scope to `code.j4k.dev`. Do it once in `~/.npmrc`:
 
@@ -87,9 +92,15 @@ askpplx config --set-api-key "pplx-..."
 
 When the API reports an incomplete response, `askpplx` still prints what it received, warns on stderr, and adds `incompleteReason` to the `--json` output.
 
+If the connection drops after the API may have received a request, `askpplx` stops rather than sending your prompt again. It can retry a connection setup failure before the first request, but stops if it cannot connect to a redirect target. A temporary HTTP error from either server can trigger a retry from the original URL.
+
+If the API contradicts text it already sent for the same part of an answer, `askpplx` exits with status 1. Text already streamed to stdout stays there.
+
 If the API reports an error mid-stream, `askpplx` prints `Error: <message>` to stderr and exits with status 1.
 
 ## Examples
+
+When reading from stdin, `askpplx` limits the prompt to 10 MiB after decoding it as UTF-8. Each replacement character for invalid input counts as three bytes.
 
 ```bash
 # simple question
@@ -104,7 +115,7 @@ cat article.txt | askpplx -S "Summarize this article"
 # extract plain text from JSON response
 askpplx "Node.js LTS version" --json | jq -r '.text'
 
-# list cited source URLs
+# list unique source URLs, including uncited search results
 askpplx "Latest TypeScript release notes" --json | jq -r '.sources[].url' | sort -u
 ```
 

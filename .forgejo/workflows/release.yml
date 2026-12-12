@@ -192,19 +192,18 @@ jobs:
     needs: [plan, lint, test]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
-    # The image bakes every tool this job runs, so the job installs nothing:
-    # rustup and pip would fetch from external hosts on every run.
+    # Installing tools with rustup or pip would make each run depend on external hosts.
     container: code.j4k.dev/j4k-oss/node-rust:26-bookworm
     timeout-minutes: 30
     steps:
       - name: Require the lint and test verdicts
-        # A workflow_call job reads success even when its inner job was skipped, so only verified='true' from both workflows counts.
+        # Forgejo can report success for a workflow_call even when the called job was skipped.
         env:
           LINT_VERIFIED: ${{ needs.lint.outputs.verified }}
           TEST_VERIFIED: ${{ needs.test.outputs.verified }}
         run: |
           if [ "$LINT_VERIFIED" != true ] || [ "$TEST_VERIFIED" != true ]; then
-            echo "::error::lint.yml and test.yml must both return verified='true' (lint: '${LINT_VERIFIED}', test: '${TEST_VERIFIED}'); an empty verdict means release.yml and those workflows are out of step, so regenerate these workflows together"
+            echo "::error::lint.yml and test.yml must both return verified='true' (lint: '${LINT_VERIFIED}', test: '${TEST_VERIFIED}'). For each empty verdict, check whether the corresponding lint or test job ran. If the output definitions don't match what release.yml expects, regenerate these workflows together."
             exit 1
           fi
 
@@ -468,7 +467,7 @@ jobs:
           case "$status" in
             404) ;;
             200)
-              # A draft creates no tag, so a draft for this tag is left by an earlier failed run. A published release is never deleted.
+              # Checking Git tags alone would miss an untagged draft left by a failed upload.
               if ! jq -e '.draft == true' "$body" > /dev/null; then
                 echo "::error::$tag already has a published release, which the plan job should have found."
                 exit 1
@@ -489,7 +488,6 @@ jobs:
             status="$(request -X POST -F "attachment=@$asset" "$api/$id/assets?name=$name")"
             [ "$status" = 201 ] || refuse "Uploading $name" "$status"
           done
-          # Publishing creates the tag at target_commitish.
           status="$(request -X PATCH -H 'Content-Type: application/json' --data '{"draft":false}' "$api/$id")"
           [ "$status" = 200 ] || refuse "Publishing the release for $tag" "$status"
           echo "Published $tag at $SHA."

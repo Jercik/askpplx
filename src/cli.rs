@@ -1,5 +1,13 @@
-use std::io;
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    os::unix::ffi::OsStrExt,
+    path::PathBuf,
+};
 use terminal_size::terminal_size_of;
+
+const CONTEXT_SIZES: [&str; 3] = ["low", "medium", "high"];
+const DEFAULT_CONTEXT: &str = "high";
 
 pub const PRESETS: [&str; 5] = ["fast", "low", "medium", "high", "xhigh"];
 
@@ -25,60 +33,192 @@ pub struct Query {
     pub prompt: Option<String>,
     pub model: String,
     pub context: String,
-    pub system: Option<String>,
+    pub system: Option<PathBuf>,
     pub system_text: Option<String>,
     pub format: Format,
     pub thinking: bool,
 }
 
-pub const CONFIG_HELP: &str = "Usage: askpplx config [options]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Description {
+    Text(&'static str),
+    Model,
+    Context,
+}
 
-Manage stored configuration
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Flag {
+    alias: Option<&'static str>,
+    description: Description,
+    short: Option<&'static str>,
+    long: &'static str,
+    argument: Option<&'static str>,
+}
 
-Options:
-  --set-api-key <key>  Store Perplexity API key
-  --show-api-key       Show stored API key (masked)
-  --clear-api-key      Remove stored API key
-  --path               Show config file path
-  -h, --help           display help for command";
+impl Flag {
+    const fn new(
+        short: Option<&'static str>,
+        long: &'static str,
+        argument: Option<&'static str>,
+        description: Description,
+    ) -> Self {
+        Self {
+            description,
+            alias: None,
+            short,
+            long,
+            argument,
+        }
+    }
 
-const MODEL: &str = "-m, --model <model>";
-const SYSTEM: &str = "-s, --system <path>";
-const SYSTEM_TEXT: &str = "-S, --system-text <text>";
-const CONTEXT: &str = "-c, --context <size>";
+    fn description(self) -> String {
+        match self.description {
+            Description::Text(text) => text.into(),
+            Description::Model => format!(
+                "Perplexity Agent API preset ({}) or model ID (default: \"medium\")",
+                PRESETS.join(", ")
+            ),
+            Description::Context => format!(
+                "Search context size (choices: {}, default: {DEFAULT_CONTEXT})",
+                CONTEXT_SIZES.join(", ")
+            ),
+        }
+    }
 
-pub fn help(masked: Option<String>) -> String {
+    fn label(self) -> String {
+        let mut label = String::new();
+        if let Some(short) = self.short {
+            label.push_str(short);
+            label.push_str(", ");
+        }
+        label.push_str(self.long);
+        if let Some(value) = self.argument {
+            label.push(' ');
+            label.push_str(value);
+        }
+        label
+    }
+
+    fn matches(self, word: &OsStr) -> bool {
+        word == self.long
+            || self.alias.is_some_and(|alias| word == alias)
+            || self.short.is_some_and(|short| word == short)
+    }
+}
+
+const VERSION: Flag = Flag::new(
+    Some("-V"),
+    "--version",
+    None,
+    Description::Text("output the version number"),
+);
+const MODEL: Flag = Flag::new(Some("-m"), "--model", Some("<model>"), Description::Model);
+const SYSTEM: Flag = Flag::new(
+    Some("-s"),
+    "--system",
+    Some("<path>"),
+    Description::Text("Path to custom system prompt file"),
+);
+const SYSTEM_TEXT: Flag = Flag::new(
+    Some("-S"),
+    "--system-text",
+    Some("<text>"),
+    Description::Text("System prompt text (overrides -s)"),
+);
+const CONTEXT: Flag = Flag::new(
+    Some("-c"),
+    "--context",
+    Some("<size>"),
+    Description::Context,
+);
+const JSON: Flag = Flag::new(
+    None,
+    "--json",
+    None,
+    Description::Text("Write the answer and its metadata as a JSON report"),
+);
+const THINKING: Flag = Flag::new(
+    None,
+    "--show-thinking",
+    None,
+    Description::Text("Show model thinking/reasoning blocks"),
+);
+const NO_STREAM: Flag = Flag {
+    short: None,
+    long: "--no-stream",
+    argument: None,
+    alias: Some("--no-streaming"),
+    description: Description::Text("Disable streaming output"),
+};
+const HELP: Flag = Flag::new(
+    Some("-h"),
+    "--help",
+    None,
+    Description::Text("display help for command"),
+);
+const SET: Flag = Flag::new(
+    None,
+    "--set-api-key",
+    Some("<key>"),
+    Description::Text("Store Perplexity API key"),
+);
+const SHOW: Flag = Flag::new(
+    None,
+    "--show-api-key",
+    None,
+    Description::Text("Show stored API key (masked)"),
+);
+const CLEAR: Flag = Flag::new(
+    None,
+    "--clear-api-key",
+    None,
+    Description::Text("Remove stored API key"),
+);
+const PATH: Flag = Flag::new(
+    None,
+    "--path",
+    None,
+    Description::Text("Show config file path"),
+);
+const OPTIONS: &[Flag] = &[
+    VERSION,
+    MODEL,
+    SYSTEM,
+    SYSTEM_TEXT,
+    CONTEXT,
+    JSON,
+    THINKING,
+    NO_STREAM,
+    HELP,
+];
+const CONFIG: &[Flag] = &[SET, SHOW, CLEAR, PATH, HELP];
+
+pub fn config_help() -> String {
+    let mut output =
+        "Usage: askpplx config [options]\n\nManage stored configuration\n\nOptions:".to_owned();
+    for &flag in CONFIG {
+        output.push_str(&format!("\n  {:<21}{}", flag.label(), flag.description()));
+    }
+    output
+}
+
+pub fn help(masked: Result<Option<String>, ()>) -> String {
     let requires = match masked {
-        Some(key) => format!("Requires: PERPLEXITY_API_KEY (configured: {key})"),
-        None => "Requires:\n  - PERPLEXITY_API_KEY - MISSING! Set PERPLEXITY_API_KEY=<token> or run: askpplx config --set-api-key <token>".into(),
+        Err(()) => "Requires: PERPLEXITY_API_KEY (configuration unavailable)".into(),
+        Ok(Some(key)) => format!("Requires: PERPLEXITY_API_KEY (configured: {key})"),
+        Ok(None) => "Requires:\n  - PERPLEXITY_API_KEY - MISSING! Set PERPLEXITY_API_KEY=<token> or run: askpplx config --set-api-key <token>\n    If PERPLEXITY_API_KEY is empty, unset it to use a stored key.".into(),
     };
     let width = terminal_size_of(io::stdout()).map_or(80, |(w, _)| usize::from(w.0));
     let mut output = format!(
         "{requires}\n\nUsage: askpplx [options] [command] [prompt]\n\n{}\n\nArguments:\n  prompt                    The prompt to send to Perplexity\n\nOptions:\n",
         wrap(env!("CARGO_PKG_DESCRIPTION"), width, 0)
     );
-    let models = format!(
-        "Perplexity Agent API preset ({}) or model ID (default: \"medium\")",
-        PRESETS.join(", ")
-    );
-    for (flag, description) in [
-        ("-V, --version", "output the version number"),
-        (MODEL, models.as_str()),
-        (SYSTEM, "Path to custom system prompt file"),
-        (SYSTEM_TEXT, "System prompt text (overrides -s)"),
-        (
-            CONTEXT,
-            "Search context size: low, medium, high (choices: \"low\", \"medium\", \"high\", default: \"high\")",
-        ),
-        (
-            "--json",
-            "Output full API response as JSON (text, sources, usage)",
-        ),
-        ("--show-thinking", "Show model thinking/reasoning blocks"),
-        ("--no-stream", "Disable streaming output"),
-        ("-h, --help", "display help for command"),
-    ] {
-        output.push_str(&format!("  {flag:<26}{}\n", wrap(description, width, 28)));
+    for &flag in OPTIONS {
+        output.push_str(&format!(
+            "  {:<26}{}\n",
+            flag.label(),
+            wrap(&flag.description(), width, 28)
+        ));
     }
     output.push_str(
         r#"
@@ -92,7 +232,7 @@ Examples:
   # Summarize local text from stdin (filter style)
   cat article.txt | askpplx -S "Summarize this article"
 
-  # Extract citation URLs for source auditing
+  # List source URLs, including uncited search results
   askpplx "Latest TypeScript release notes" --json | jq -r '.sources[].url' | sort -u
 
   # Capture only answer text for scripts
@@ -129,23 +269,13 @@ pub fn usage(message: &str) -> String {
 fn unknown(arg: &str, config: bool) -> String {
     let mut message = format!("error: unknown option '{arg}'");
     if let Some(word) = arg.strip_prefix("--") {
-        let mut flags = vec![
-            "version",
-            "model",
-            "system",
-            "system-text",
-            "context",
-            "json",
-            "show-thinking",
-            "no-stream",
-            "help",
-        ];
-        if config {
-            flags.extend(["set-api-key", "show-api-key", "clear-api-key", "path"]);
-        }
+        let flags = OPTIONS
+            .iter()
+            .chain(CONFIG.iter().filter(|&&f| config && f != HELP));
         let mut best = 3;
         let mut matches = Vec::new();
-        for flag in flags {
+        for option in flags {
+            let flag = &option.long[2..];
             if flag.len().abs_diff(word.len()) > 3 {
                 continue;
             }
@@ -182,85 +312,156 @@ fn excess(args: &[String], config: bool) -> String {
     ))
 }
 
-fn split_flag(arg: &str) -> (&str, Option<&str>) {
-    if arg.starts_with("--") {
-        if let Some((flag, value)) = arg.split_once('=') {
-            return (flag, Some(value));
+fn split_flag<'a>(arg: &'a OsStr, options: &[Flag]) -> Option<(Flag, Option<&'a OsStr>)> {
+    for &flag in options {
+        if flag.matches(arg) {
+            return Some((flag, None));
         }
-    } else if arg.len() > 2 && matches!(arg.get(..2), Some("-m" | "-s" | "-S" | "-c")) {
-        return (&arg[..2], Some(&arg[2..]));
+        if flag.argument.is_some() {
+            if let Some(value) = arg
+                .as_bytes()
+                .strip_prefix(flag.long.as_bytes())
+                .and_then(|s| s.strip_prefix(b"="))
+            {
+                return Some((flag, Some(OsStr::from_bytes(value))));
+            }
+            if let Some(value) = flag
+                .short
+                .and_then(|short| arg.as_bytes().strip_prefix(short.as_bytes()))
+            {
+                return Some((flag, Some(OsStr::from_bytes(value))));
+            }
+        }
     }
-    (arg, None)
+    None
 }
 
-fn value(
-    flag: &str,
-    inline: Option<&str>,
-    args: &mut impl Iterator<Item = String>,
-) -> Result<String, String> {
+fn option_value(
+    flag: Flag,
+    inline: Option<&OsStr>,
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<OsString, String> {
     inline
-        .map(str::to_owned)
+        .map(OsStr::to_owned)
         .or_else(|| args.next())
-        .ok_or_else(|| usage(&format!("error: option '{flag}' argument missing")))
+        .ok_or_else(|| {
+            usage(&format!(
+                "error: option '{}' argument missing",
+                flag.label()
+            ))
+        })
 }
 
-pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+fn text_value(
+    flag: Flag,
+    inline: Option<&OsStr>,
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<String, String> {
+    Ok(option_value(flag, inline, args)?
+        .to_string_lossy()
+        .into_owned())
+}
+
+pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Action, String> {
     let mut query = Query {
         prompt: None,
         model: "medium".into(),
-        context: "high".into(),
+        context: DEFAULT_CONTEXT.into(),
         system: None,
         system_text: None,
         format: Format::Stream,
         thinking: false,
     };
+    let mut config = ConfigOptions::default();
     let mut operands = Vec::new();
-    let mut rest = Vec::new();
-    while let Some(arg) = args.next() {
-        match split_flag(&arg) {
-            ("--", None) => {
-                if rest.is_empty() {
-                    operands.extend(args);
-                } else {
-                    rest.push(arg);
-                    rest.extend(args);
-                }
-                break;
+    let mut invalid = None;
+    let mut help = false;
+    while let Some(raw) = args.next() {
+        let arg = raw.to_string_lossy().into_owned();
+        if arg == "--" {
+            if !help && invalid.is_none() {
+                operands.extend(args.map(|arg| arg.to_string_lossy().into_owned()));
             }
-            ("-V" | "--version", None) => return Ok(Action::Version),
-            ("-m" | "--model", v) => query.model = value(MODEL, v, &mut args)?,
-            ("-s" | "--system", v) => query.system = Some(value(SYSTEM, v, &mut args)?),
-            ("-S" | "--system-text", v) => {
-                query.system_text = Some(value(SYSTEM_TEXT, v, &mut args)?)
-            }
-            ("-c" | "--context", v) => {
-                let size = value(CONTEXT, v, &mut args)?;
-                if !matches!(size.as_str(), "low" | "medium" | "high") {
+            break;
+        }
+        let in_config = operands.first().is_some_and(|s| s == "config");
+        let local = if in_config { CONFIG } else { &[] };
+        match split_flag(&raw, local).or_else(|| split_flag(&raw, OPTIONS)) {
+            Some((SET, inline)) => {
+                let key = text_value(SET, inline, &mut args)?;
+                if key.trim().is_empty() {
                     return Err(usage(&format!(
-                        "error: option '{CONTEXT}' argument '{size}' is invalid. Allowed choices are low, medium, high."
+                        "error: option '{}' requires a nonempty API key",
+                        SET.label()
+                    )));
+                }
+                config.set = Some(key);
+            }
+            Some((SHOW, _)) => config.show = true,
+            Some((CLEAR, _)) => config.clear = true,
+            Some((PATH, _)) => config.path = true,
+            Some((HELP, _)) => help = true,
+            Some((VERSION, _)) => return Ok(Action::Version),
+            Some((MODEL, v)) => {
+                let model = text_value(MODEL, v, &mut args)?;
+                if model.trim().is_empty() {
+                    return Err(usage(&format!(
+                        "error: option '{}' requires a nonempty preset or model ID",
+                        MODEL.label()
+                    )));
+                }
+                query.model = model;
+            }
+            Some((SYSTEM, inline)) => {
+                query.system = Some(option_value(SYSTEM, inline, &mut args)?.into())
+            }
+            Some((SYSTEM_TEXT, v)) => {
+                query.system_text = Some(text_value(SYSTEM_TEXT, v, &mut args)?)
+            }
+            Some((CONTEXT, v)) => {
+                let size = text_value(CONTEXT, v, &mut args)?;
+                if !CONTEXT_SIZES.contains(&size.as_str()) {
+                    return Err(usage(&format!(
+                        "error: option '{}' argument '{size}' is invalid. Allowed choices are {}.",
+                        CONTEXT.label(),
+                        CONTEXT_SIZES.join(", ")
                     )));
                 }
                 query.context = size;
             }
-            ("--json", None) => query.format = Format::Json,
-            ("--show-thinking", None) => query.thinking = true,
-            ("--no-stream" | "--no-streaming", None) => {
+            Some((JSON, _)) => query.format = Format::Json,
+            Some((THINKING, _)) => query.thinking = true,
+            Some((NO_STREAM, _)) => {
                 if query.format != Format::Json {
                     query.format = Format::Text;
                 }
             }
-            _ if !rest.is_empty() || (arg.starts_with('-') && arg != "-") => rest.push(arg),
-            _ => operands.push(arg),
+            _ if arg.starts_with('-')
+                && arg != "-"
+                && !(in_config && arg.parse::<f64>().is_ok()) =>
+            {
+                invalid.get_or_insert(arg);
+            }
+            _ if in_config || (!help && invalid.is_none()) => operands.push(arg),
+            _ => {}
         }
     }
-    if operands.first().is_some_and(|s| s == "config") {
-        return config(operands.split_off(1), rest.into_iter());
+    let in_config = operands.first().is_some_and(|s| s == "config");
+    if help {
+        return Ok(if in_config {
+            Action::ConfigHelp
+        } else {
+            Action::Help
+        });
     }
-    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        return Ok(Action::Help);
+    if let Some(flag) = invalid {
+        return Err(unknown(&flag, in_config));
     }
-    if let Some(flag) = rest.first() {
-        return Err(unknown(flag, false));
+    if in_config {
+        if operands.len() > 1 {
+            return Err(excess(&operands[1..], true));
+        }
+        return config.action();
     }
     if operands.len() > 1 {
         return Err(excess(&operands, false));
@@ -269,48 +470,26 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     Ok(Action::Ask(query))
 }
 
-fn config(
-    mut operands: Vec<String>,
-    mut args: impl Iterator<Item = String>,
-) -> Result<Action, String> {
-    let mut set = None;
-    let (mut show, mut clear, mut path, mut help) = (false, false, false, false);
-    let mut invalid = None;
-    while let Some(arg) = args.next() {
-        match split_flag(&arg) {
-            ("--", None) => {
-                operands.extend(args);
-                break;
-            }
-            ("--set-api-key", v) => set = Some(value("--set-api-key <key>", v, &mut args)?),
-            ("--show-api-key", None) => show = true,
-            ("--clear-api-key", None) => clear = true,
-            ("--path", None) => path = true,
-            ("-h" | "--help", None) => help = true,
-            _ if arg.starts_with('-') && arg != "-" && arg.parse::<f64>().is_err() => {
-                invalid.get_or_insert(arg);
-            }
-            _ => operands.push(arg),
+#[derive(Default)]
+struct ConfigOptions {
+    set: Option<String>,
+    show: bool,
+    clear: bool,
+    path: bool,
+}
+
+impl ConfigOptions {
+    fn action(self) -> Result<Action, String> {
+        if let Some(key) = self.set {
+            Ok(Action::Set(key))
+        } else if self.show {
+            Ok(Action::Show)
+        } else if self.clear {
+            Ok(Action::Clear)
+        } else if self.path {
+            Ok(Action::Path)
+        } else {
+            Err(config_help())
         }
-    }
-    if help {
-        return Ok(Action::ConfigHelp);
-    }
-    if let Some(flag) = invalid {
-        return Err(unknown(&flag, true));
-    }
-    if !operands.is_empty() {
-        return Err(excess(&operands, true));
-    }
-    if let Some(key) = set.filter(|s| !s.is_empty()) {
-        Ok(Action::Set(key))
-    } else if show {
-        Ok(Action::Show)
-    } else if clear {
-        Ok(Action::Clear)
-    } else if path {
-        Ok(Action::Path)
-    } else {
-        Err(CONFIG_HELP.into())
     }
 }

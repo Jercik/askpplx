@@ -48,7 +48,7 @@ snapshot_commit=$(
   if git rev-parse --quiet --verify HEAD >/dev/null; then
     snapshot_parent=(-p HEAD)
   fi
-  # During a merge, give the snapshot commit HEAD and every MERGE_HEAD entry as parents, so checks that judge history see the merge.
+  # With only one parent, history checks would mistake a merge for an ordinary commit.
   merge_head_file=$(git rev-parse --git-path MERGE_HEAD)
   if [[ -f $merge_head_file ]]; then
     while IFS= read -r merge_parent; do
@@ -60,7 +60,9 @@ snapshot_commit=$(
   git commit-tree "${snapshot_parent[@]+"${snapshot_parent[@]}"}" -m "pre-commit snapshot" "$snapshot_tree"
 )
 
-# An inherited index makes `git worktree add` fail or overwrite the index being committed. The loop leaves the Git config variables set because they carry the caller's core.autocrlf override; without it, line endings in the snapshot can change.
+# An inherited index makes `git worktree add` fail or overwrite the index being committed.
+# Clearing Git's config variables can discard the caller's core.autocrlf override
+# and change line endings in the snapshot.
 for git_local_env_var in $(git rev-parse --local-env-vars); do
   case "$git_local_env_var" in
     GIT_CONFIG_PARAMETERS | GIT_CONFIG_COUNT) ;;

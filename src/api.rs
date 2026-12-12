@@ -1,4 +1,4 @@
-use crate::cli::{PRESETS, Query};
+use crate::cli::PRESETS;
 use serde_json::{Value, json};
 use std::{
     io::Read,
@@ -13,26 +13,50 @@ use url::Url;
 
 pub const ENDPOINT: &str = "https://api.perplexity.ai/v1/agent";
 
-pub fn request(query: &Query, prompt: &str, system: &str) -> String {
-    let choice = if PRESETS.contains(&query.model.as_str()) {
+pub fn request(model: &str, context: &str, prompt: &str, system: &str) -> String {
+    let choice = if PRESETS.contains(&model) {
         "preset"
     } else {
         "model"
     };
     json!({
-        (choice):query.model,
+        (choice):model,
         "input":[{"type":"message","role":"system","content":system},{"type":"message","role":"user","content":prompt}],
-        "tools":[{"type":"web_search","search_context_size":query.context}],
+        "tools":[{"type":"web_search","search_context_size":context}],
         "stream":true
     }).to_string()
 }
 
+fn backoff(attempt: u32) -> Option<Duration> {
+    (attempt < 2).then(|| Duration::from_secs(1 << attempt))
+}
+
+fn before_send(redirects: u8, error: &ureq::Error) -> bool {
+    if redirects != 0 {
+        return false;
+    }
+    use ureq::{Error, Timeout};
+    match error {
+        Error::HostNotFound
+        | Error::ConnectionFailed
+        | Error::Timeout(Timeout::Resolve | Timeout::Connect) => true,
+        Error::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
+        ),
+        _ => false,
+    }
+}
+
 fn retry(status: u16, header: Option<&str>, attempt: u32, now: SystemTime) -> Option<Duration> {
-    if attempt >= 2 || !matches!(status, 408 | 409 | 429 | 500..) {
+    let delay = backoff(attempt)?;
+    if !matches!(status, 408 | 409 | 429 | 500..) {
         return None;
     }
     let Some(header) = header else {
-        return Some(Duration::from_secs(1 << attempt));
+        return Some(delay);
     };
     let seconds = header
         .trim()
@@ -44,7 +68,7 @@ fn retry(status: u16, header: Option<&str>, attempt: u32, now: SystemTime) -> Op
                 .ok()
                 .map(|t| t.duration_since(now).unwrap_or_default().as_secs_f64())
         })
-        .unwrap_or((1 << attempt) as f64);
+        .unwrap_or(delay.as_secs_f64());
     (seconds <= 60.0).then(|| Duration::from_millis((seconds * 1000.0) as u64))
 }
 
@@ -55,7 +79,7 @@ fn message(body: Value) -> Option<String> {
         Some(Value::String(s)) => Some(s.clone()),
         Some(Value::Object(obj)) => match obj.get("message") {
             None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()).filter(|s| !s.is_empty()),
+            Some(Value::String(s)) => Some(s.clone()),
             _ => return None,
         },
         _ => return None,
@@ -68,6 +92,9 @@ fn message(body: Value) -> Option<String> {
                 .iter()
                 .map(|e| e.get("msg")?.as_str())
                 .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .filter(|msg| !msg.trim().is_empty())
+                .collect::<Vec<_>>()
                 .join(", "),
         ),
         _ => return None,
@@ -77,7 +104,10 @@ fn message(body: Value) -> Option<String> {
         Some(Value::String(s)) => Some(s.clone()),
         _ => return None,
     };
-    error.or(detail).or(message)
+    [error, detail, message]
+        .into_iter()
+        .flatten()
+        .find(|text| !text.trim().is_empty())
 }
 
 fn failure(status: StatusCode, text: &str) -> String {
@@ -96,12 +126,23 @@ fn failure(status: StatusCode, text: &str) -> String {
     }
 }
 
+enum SendError {
+    NotSent(String),
+    Failed(String),
+}
+
+impl SendError {
+    fn failed(error: impl std::fmt::Display) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
 fn send(
     agent: &Agent,
     mut url: Url,
     key: &str,
     payload: &str,
-) -> Result<http::Response<Body>, String> {
+) -> Result<http::Response<Body>, SendError> {
     let mut post = true;
     let mut authenticated = true;
     for redirects in 0..=20 {
@@ -114,12 +155,18 @@ fn send(
                 .method("POST")
                 .header("Content-Type", "application/json")
                 .body(payload)
-                .map_err(|e| e.to_string())?;
+                .map_err(SendError::failed)?;
             agent.run(req)
         } else {
-            agent.run(request.body(()).map_err(|e| e.to_string())?)
+            agent.run(request.body(()).map_err(SendError::failed)?)
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| {
+            if before_send(redirects, &error) {
+                SendError::NotSent(error.to_string())
+            } else {
+                SendError::failed(error)
+            }
+        })?;
         let status = response.status().as_u16();
         let Some(location) = response
             .headers()
@@ -129,16 +176,16 @@ fn send(
             return Ok(response);
         };
         if redirects == 20 {
-            return Err("redirect count exceeded".into());
+            return Err(SendError::failed("redirect count exceeded"));
         }
         let mut next = url
-            .join(location.to_str().map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+            .join(location.to_str().map_err(SendError::failed)?)
+            .map_err(SendError::failed)?;
         if !matches!(next.scheme(), "http" | "https")
             || !next.username().is_empty()
             || next.password().is_some()
         {
-            return Err("invalid redirect URL".into());
+            return Err(SendError::failed("invalid redirect URL"));
         }
         next.set_fragment(None);
         authenticated &= next.origin() == url.origin();
@@ -161,13 +208,11 @@ pub fn post(url: &str, key: &str, payload: &str) -> Result<Body, String> {
         .new_agent();
     let mut attempt = 0;
     loop {
-        let sent = send(&agent, url.clone(), key, payload);
-        let delay = match sent {
-            Err(e) => {
-                if attempt >= 2 {
-                    return Err(format!("Cannot connect to the Perplexity API: {e}"));
-                }
-                Duration::from_secs(1 << attempt)
+        let delay = match send(&agent, url.clone(), key, payload) {
+            Err(SendError::NotSent(error)) => backoff(attempt)
+                .ok_or_else(|| format!("Cannot connect to the Perplexity API: {error}"))?,
+            Err(SendError::Failed(error)) => {
+                return Err(format!("The Perplexity API request failed: {error}"));
             }
             Ok(response) => {
                 let status = response.status();
@@ -202,13 +247,14 @@ pub fn post(url: &str, key: &str, payload: &str) -> Result<Body, String> {
 mod tests {
     use super::*;
     use crate::{
-        cli::{self, Action, Format},
+        cli::{self, Action, Format, Query},
         sse,
     };
     use tiny_http::{Header, Response, Server};
 
     fn query(args: &[&str]) -> Query {
-        let Action::Ask(query) = cli::parse(args.iter().map(|s| s.to_string())).unwrap() else {
+        let Action::Ask(query) = cli::parse(args.iter().map(std::ffi::OsString::from)).unwrap()
+        else {
             panic!("expected a query")
         };
         query
@@ -224,7 +270,12 @@ mod tests {
             "  verbatim ",
             "--no-streaming",
         ]);
-        let payload = request(&q, "  hello", &crate::system_prompt(&q).unwrap());
+        let payload = request(
+            &q.model,
+            &q.context,
+            "  hello",
+            &crate::system_prompt(&q).unwrap(),
+        );
         assert_eq!(
             serde_json::from_str::<Value>(&payload).unwrap(),
             json!({
@@ -259,7 +310,7 @@ mod tests {
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/agent", server.server_addr());
         let client = thread::spawn(move || {
-            let payload = request(&query(&["-c", "low"]), "What is new?", "Be brief.");
+            let payload = request("medium", "low", "What is new?", "Be brief.");
             let response = post(&url, "example", &payload).unwrap();
             let mut chunks = Vec::new();
             sse::render(response.into_reader(), Format::Stream, false, |s| {
@@ -314,6 +365,31 @@ mod tests {
 
     #[test]
     fn same_origin_redirects_keep_the_key_and_only_307_and_308_repeat_the_post() {
+        let request = |status| {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1/agent", server.server_addr());
+            let client = thread::spawn(move || post(&url, "example", "{}").unwrap());
+            redirect(receive(&server), status, "next");
+            let mut next = receive(&server);
+            assert_eq!(next.url(), "/v1/next");
+            assert_eq!(authorization(&next), Some("Bearer example"));
+            let mut payload = String::new();
+            next.as_reader().read_to_string(&mut payload).unwrap();
+            let method = next.method().as_str().to_owned();
+            let content_type = next.headers().iter().any(|h| h.field.equiv("Content-Type"));
+            next.respond(Response::from_string("ok")).unwrap();
+            client.join().unwrap();
+            (method, payload, content_type)
+        };
+        assert_eq!(request(301), ("GET".into(), "".into(), false));
+        assert_eq!(request(302), ("GET".into(), "".into(), false));
+        assert_eq!(request(303), ("GET".into(), "".into(), false));
+        assert_eq!(request(307), ("POST".into(), "{}".into(), true));
+        assert_eq!(request(308), ("POST".into(), "{}".into(), true));
+    }
+
+    #[test]
+    fn a_redirect_after_a_repeated_post_can_switch_to_get() {
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/agent", server.server_addr());
         let client = thread::spawn(move || post(&url, "example", "{}").unwrap());
@@ -375,6 +451,68 @@ mod tests {
         assert_eq!(client.join().unwrap(), "third");
     }
 
+    fn read_post(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        use std::io::{BufRead, BufReader};
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+        }
+        assert!(headers.starts_with("POST /v1/agent HTTP/1.1\r\n"));
+        let mut payload = [0; 2];
+        reader.read_exact(&mut payload).unwrap();
+        assert_eq!(&payload, b"{}");
+        reader.into_inner()
+    }
+
+    #[test]
+    fn lost_response_headers_do_not_replay_the_post() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/agent", listener.local_addr().unwrap());
+        let client = thread::spawn(move || post(&url, "example", "{}"));
+        let first = read_post(&listener);
+        let server = Server::from_listener(listener, None).unwrap();
+        thread::scope(|scope| {
+            let replay = scope.spawn(|| {
+                let request = server.recv().ok()?;
+                request.respond(Response::from_string("replayed")).unwrap();
+                Some(())
+            });
+            drop(first);
+            let result = client.join();
+            server.unblock();
+            assert!(replay.join().unwrap().is_none());
+            assert!(
+                result
+                    .unwrap()
+                    .unwrap_err()
+                    .starts_with("The Perplexity API request failed: ")
+            );
+        });
+    }
+
+    #[test]
+    fn only_connection_setup_errors_are_safe_to_retry() {
+        assert!(before_send(0, &ureq::Error::HostNotFound));
+        assert!(!before_send(1, &ureq::Error::HostNotFound));
+        assert!(before_send(
+            0,
+            &ureq::Error::Timeout(ureq::Timeout::Connect)
+        ));
+        assert!(!before_send(
+            0,
+            &ureq::Error::Timeout(ureq::Timeout::RecvResponse)
+        ));
+        assert!(!before_send(
+            0,
+            &ureq::Error::Io(std::io::ErrorKind::ConnectionReset.into())
+        ));
+    }
+
     #[test]
     fn backoff_respects_retry_after_and_stops_after_two_retries() {
         let now = SystemTime::UNIX_EPOCH;
@@ -397,6 +535,17 @@ mod tests {
     fn errors_include_the_api_message_or_the_status_and_raw_body() {
         assert_eq!(
             failure(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"","detail":"Invalid model"}"#
+            ),
+            "Invalid model"
+        );
+        assert_eq!(
+            failure(StatusCode::BAD_REQUEST, r#"{"error":" ","detail":[]}"#),
+            r#"400 Bad Request: {"error":" ","detail":[]}"#
+        );
+        assert_eq!(
+            failure(
                 StatusCode::UNAUTHORIZED,
                 r#"{"error":{"message":"Invalid API key"}}"#
             ),
@@ -405,7 +554,7 @@ mod tests {
         assert_eq!(
             failure(
                 StatusCode::BAD_REQUEST,
-                r#"{"detail":[{"msg":"one"},{"msg":"two"}]}"#
+                r#"{"detail":[{"msg":"one"},{"msg":" "},{"msg":"two"}]}"#
             ),
             "one, two"
         );

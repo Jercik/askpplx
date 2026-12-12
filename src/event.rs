@@ -1,9 +1,11 @@
-use crate::{json::invalid_type, text::Index};
+use crate::{js_json::invalid_type, text::Index};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Number, Value};
 
-fn optional<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+fn non_null_if_present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 
@@ -69,7 +71,7 @@ pub struct Message {
 pub struct Part {
     #[serde(rename = "type")]
     pub kind: String,
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub text: Option<String>,
     pub annotations: Option<Vec<Annotation>>,
     #[serde(flatten)]
@@ -78,9 +80,9 @@ pub struct Part {
 
 #[derive(Deserialize)]
 pub struct Annotation {
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub url: Option<String>,
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub title: Option<String>,
     #[serde(flatten)]
     _extra: serde::de::IgnoredAny,
@@ -99,15 +101,15 @@ pub struct Fetch {
 
 #[derive(Deserialize)]
 pub struct SearchResult {
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub id: Option<Number>,
     pub title: String,
     pub url: String,
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub snippet: Option<String>,
     pub date: Option<String>,
     pub last_updated: Option<String>,
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub source: Option<String>,
     #[serde(flatten)]
     _extra: serde::de::IgnoredAny,
@@ -117,7 +119,7 @@ pub struct SearchResult {
 pub struct Page {
     pub title: String,
     pub url: String,
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub snippet: Option<String>,
     #[serde(flatten)]
     _extra: serde::de::IgnoredAny,
@@ -137,11 +139,11 @@ pub struct Usage {
 
 #[derive(Deserialize, Default)]
 pub struct InputTokens {
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub cached_tokens: Option<f64>,
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub cache_creation_input_tokens: Option<f64>,
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub cache_read_input_tokens: Option<f64>,
     #[serde(flatten)]
     _extra: serde::de::IgnoredAny,
@@ -149,7 +151,7 @@ pub struct InputTokens {
 
 #[derive(Deserialize)]
 pub struct OutputTokens {
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub reasoning_tokens: Option<f64>,
     #[serde(flatten)]
     _extra: serde::de::IgnoredAny,
@@ -157,7 +159,7 @@ pub struct OutputTokens {
 
 #[derive(Deserialize)]
 pub struct Tool {
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub invocation: Option<Number>,
     #[serde(flatten)]
     _extra: serde::de::IgnoredAny,
@@ -165,13 +167,13 @@ pub struct Tool {
 
 #[derive(Deserialize)]
 pub struct Cost {
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub currency: Option<String>,
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub input_cost: Option<Number>,
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub output_cost: Option<Number>,
-    #[serde(default, deserialize_with = "optional")]
+    #[serde(default, deserialize_with = "non_null_if_present")]
     pub total_cost: Option<Number>,
     pub cache_creation_cost: Option<Number>,
     pub cache_read_cost: Option<Number>,
@@ -180,67 +182,75 @@ pub struct Cost {
     _extra: serde::de::IgnoredAny,
 }
 
-pub fn decode<T: DeserializeOwned>(data: &Value) -> Result<T, String> {
+pub fn decode<T: DeserializeOwned>(data: Value) -> Result<T, String> {
     if !data.is_object() {
         return Err(format!(
             "Unexpected event from the Perplexity API: {}",
-            invalid_type("object", Some(data), "")
+            invalid_type("object", Some(&data), None)
         ));
     }
-    serde_path_to_error::deserialize(data).map_err(|error| {
-        use serde_path_to_error::Segment;
-        let mut path = String::new();
-        let mut at = Some(data);
-        for part in error.path() {
-            match part {
-                Segment::Map { key } => {
-                    if !path.is_empty() {
-                        path.push('.');
-                    }
-                    path.push_str(key);
-                    at = at.and_then(|v| v.get(key));
-                }
-                Segment::Seq { index } => {
-                    path.push_str(&format!("[{index}]"));
-                    at = at.and_then(|v| v.get(index));
-                }
-                _ => {}
-            }
-        }
-        let message = error.inner().to_string();
-        let missing = message
-            .strip_prefix("missing field `")
-            .and_then(|s| s.strip_suffix('`'));
-        if let Some(key) = missing {
-            if !path.is_empty() {
-                path.push('.');
-            }
-            path.push_str(key);
-            at = None;
-        }
-        let field = path.rsplit('.').next().unwrap_or_default();
-        let expected = match field {
-            "input_tokens"
-            | "output_tokens"
-            | "output_index"
-            | "sequence_number"
-            | "content_index"
-            | "invocation"
-            | "cached_tokens"
-            | "cache_creation_input_tokens"
-            | "cache_read_input_tokens"
-            | "reasoning_tokens" => "number",
-            "results" | "contents" | "output" | "annotations" | "content" | "queries" => "array",
-            "id" if path.contains("results[") => "number",
-            cost if cost.ends_with("_cost") => "number",
-            _ if message.contains("expected struct") || message.contains("expected a map") => {
-                "object"
-            }
-            _ => "string",
-        };
-        format!(
-            "Unexpected event from the Perplexity API: {}",
-            invalid_type(expected, at, &path)
-        )
+    serde_path_to_error::deserialize(&data).map_err(|error| {
+        let detail = describe_schema_error::<T>(data, error);
+        format!("Unexpected event from the Perplexity API: {detail}")
     })
+}
+
+fn describe_schema_error<T: DeserializeOwned>(
+    mut data: Value,
+    error: serde_path_to_error::Error<serde_json::Error>,
+) -> String {
+    use serde_path_to_error::Segment;
+    let mut path = String::new();
+    let mut at = Some(&mut data);
+    for part in error.path() {
+        match part {
+            Segment::Map { key } => {
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(key);
+                at = at.and_then(|v| v.get_mut(key));
+            }
+            Segment::Seq { index } => {
+                path.push_str(&format!("[{index}]"));
+                at = at.and_then(|v| v.get_mut(index));
+            }
+            _ => {}
+        }
+    }
+    let message = error.inner().to_string();
+    let missing = message
+        .strip_prefix("missing field `")
+        .and_then(|s| s.strip_suffix('`'));
+    // Serde names a missing field but omits the type our diagnostic needs.
+    let (actual, detail) = if let Some(key) = missing
+        && let Some(Value::Object(fields)) = at
+    {
+        if !path.is_empty() {
+            path.push('.');
+        }
+        path.push_str(key);
+        fields.insert(key.into(), Value::Null);
+        (
+            None,
+            T::deserialize(&data)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or(message),
+        )
+    } else {
+        (at.as_deref(), message)
+    };
+    let expected = match detail
+        .rsplit_once("expected ")
+        .map(|(_, expected)| expected)
+    {
+        Some("a number" | "a JSON number" | "f64" | "f32" | "u64" | "i64") => "number",
+        Some("a sequence") => "array",
+        Some("a map") => "object",
+        Some("a string") => "string",
+        Some(kind) if kind.starts_with("struct ") => "object",
+        _ => return format!("{detail} at {path}"),
+    };
+    invalid_type(expected, actual, Some(&path))
 }

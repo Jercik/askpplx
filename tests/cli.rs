@@ -38,6 +38,7 @@ impl Home {
     }
 }
 
+#[track_caller]
 fn check(output: Output, code: i32, stdout: &str, stderr: &str) {
     assert_eq!(output.status.code(), Some(code), "{output:?}");
     assert_eq!(String::from_utf8(output.stdout).unwrap(), stdout);
@@ -48,12 +49,6 @@ fn check(output: Output, code: i32, stdout: &str, stderr: &str) {
 fn config_preserves_unrelated_fields_and_stays_private() {
     let home = Home::new();
     let path = home.path();
-    let location = home.run(&["config", "--path"]);
-    assert!(location.status.success());
-    assert_eq!(
-        PathBuf::from(String::from_utf8(location.stdout).unwrap().trim_end()),
-        path
-    );
     check(
         home.run(&["config", "--show-api-key"]),
         0,
@@ -193,14 +188,21 @@ fn system_file_error_names_the_path() {
 }
 
 #[test]
+fn empty_model_is_rejected_before_credentials_are_checked() {
+    let home = Home::new();
+    let error = "error: option '-m, --model <model>' requires a nonempty preset or model ID\n(add --help for additional information)\n";
+    check(home.run(&["--model=", "question"]), 1, "", error);
+    check(home.run(&["-m", "", "question"]), 1, "", error);
+    check(home.run(&["--model", "  ", "question"]), 1, "", error);
+}
+
+#[test]
 fn commander_diagnostics() {
     let home = Home::new();
-    check(
-        home.run(&["--jsno"]),
-        1,
-        "",
-        "error: unknown option '--jsno'\n(Did you mean --json?)\n(add --help for additional information)\n",
-    );
+    let typo = "error: unknown option '--jsno'\n(Did you mean --json?)\n(add --help for additional information)\n";
+    check(home.run(&["--jsno"]), 1, "", typo);
+    check(home.run(&["--jsno", "--", "--help"]), 1, "", typo);
+    check(home.run(&["--jsno", "--", "-h"]), 1, "", typo);
     check(
         home.run(&["config", "--set-api-key"]),
         1,
@@ -236,17 +238,196 @@ fn a_closed_stdout_is_successful_and_quiet() {
 #[test]
 fn a_closed_stderr_preserves_the_commands_exit_status() {
     let home = Home::new();
-    for (args, code) in [
-        (&["--jsno"][..], 1),
-        (&["config", "--clear-api-key"][..], 0),
-    ] {
+    let closed = |args: &[&str]| {
         let (reader, writer) = UnixStream::pair().unwrap();
         drop(reader);
-        let output = home
-            .command(args)
+        home.command(args)
             .stderr(OwnedFd::from(writer))
             .output()
-            .unwrap();
-        check(output, code, "", "");
-    }
+            .unwrap()
+    };
+    check(closed(&["--jsno"]), 1, "", "");
+    check(closed(&["config", "--clear-api-key"]), 0, "", "");
+}
+
+#[test]
+fn config_preserves_unknown_numbers_and_rejects_malformed_utf8() {
+    let home = Home::new();
+    let path = home.path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        r#"{"other":[9007199254740993,18446744073709551617]}"#,
+    )
+    .unwrap();
+    check(
+        home.run(&["config", "--set-api-key", "example"]),
+        0,
+        "",
+        "API key stored successfully.\n",
+    );
+    check(
+        home.run(&["config", "--clear-api-key"]),
+        0,
+        "",
+        "API key cleared.\n",
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "{\n\t\"other\": [9007199254740993,18446744073709551617]\n}"
+    );
+    let invalid = b"{\"other\":\"\xff\"}";
+    fs::write(&path, invalid).unwrap();
+    let output = home.run(&["config", "--clear-api-key"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.ends_with(b"is not valid JSON.\n"));
+    assert_eq!(fs::read(&path).unwrap(), invalid);
+}
+
+#[test]
+fn invalid_path_bytes_do_not_select_a_different_prompt() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let home = Home::new();
+    fs::create_dir(home.0.path().join("prompt-�")).unwrap();
+    let output = home
+        .command(&["question"])
+        .arg(OsStr::from_bytes(b"--system=prompt-\xff"))
+        .env("PERPLEXITY_API_KEY", "fake")
+        .output()
+        .unwrap();
+    check(
+        output,
+        1,
+        "",
+        "Error: System prompt file not found: prompt-�\n",
+    );
+}
+
+#[test]
+fn help_describes_the_report_and_explains_empty_key_overrides() {
+    let home = Home::new();
+    let text = String::from_utf8(home.run(&["--help"]).stdout).unwrap();
+    assert!(text.contains("--no-stream "));
+    assert!(!text.contains("--no-streaming"));
+    assert!(text.contains("Write the answer and its metadata as a JSON report"));
+    assert!(text.contains("If PERPLEXITY_API_KEY is empty, unset it to use a stored key."));
+    assert!(text.contains("Search context size (choices: low, medium, high,"));
+}
+
+#[test]
+fn help_is_available_even_when_config_cannot_be_read() {
+    let home = Home::new();
+    let path = home.path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"{\"other\":\"\xff\"}").unwrap();
+    let output = home.run(&["--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.starts_with(
+        b"Requires: PERPLEXITY_API_KEY (configuration unavailable)\n\nUsage: askpplx "
+    ));
+    assert!(output.stderr.ends_with(b"is not valid JSON.\n"));
+}
+
+#[test]
+fn empty_override_explains_why_the_stored_key_is_not_used() {
+    let home = Home::new();
+    let path = home.path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, r#"{"perplexityApiKey":"stored"}"#).unwrap();
+    let output = home
+        .command(&["-s", "missing", "question"])
+        .env("PERPLEXITY_API_KEY", "")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output
+            .stderr
+            .ends_with(b"Unset PERPLEXITY_API_KEY to use a stored key.\n")
+    );
+}
+
+#[test]
+fn config_binds_a_key_even_when_it_looks_like_a_model_option() {
+    let home = Home::new();
+    check(
+        home.run(&["config", "--set-api-key", "-mexample"]),
+        0,
+        "",
+        "API key stored successfully.\n",
+    );
+    let stored = fs::read(home.path()).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(value["perplexityApiKey"], "-mexample");
+    check(
+        home.run(&["config", "--set-api-key=-mexample"]),
+        0,
+        "",
+        "API key stored successfully.\n",
+    );
+    assert_eq!(fs::read(home.path()).unwrap(), stored);
+}
+
+#[test]
+fn config_path_preserves_non_utf8_directory_names() {
+    use std::os::unix::ffi::OsStrExt;
+    let home = Home::new();
+    let out = home
+        .command(&["config", "--path"])
+        .env("HOME", std::ffi::OsStr::from_bytes(b"/home-\xff"))
+        .env("XDG_CONFIG_HOME", std::ffi::OsStr::from_bytes(b"/xdg-\xff"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        out.stdout,
+        b"/home-\xff/Library/Preferences/askpplx/config.json\n"
+    );
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(out.stdout, b"/xdg-\xff/askpplx/config.json\n");
+}
+
+#[test]
+fn config_accepts_global_flags_on_either_side_of_the_command() {
+    let home = Home::new();
+    check(
+        home.run(&["-m", "fast", "config", "--show-api-key"]),
+        0,
+        "No API key stored.\n",
+        "",
+    );
+    check(
+        home.run(&["config", "-m", "fast", "--show-api-key"]),
+        0,
+        "No API key stored.\n",
+        "",
+    );
+}
+
+#[test]
+fn an_empty_key_cannot_select_another_config_action() {
+    let home = Home::new();
+    let path = home.path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, r#"{"perplexityApiKey":"original"}"#).unwrap();
+    let error = "error: option '--set-api-key <key>' requires a nonempty API key\n(add --help for additional information)\n";
+    check(home.run(&["config", "--set-api-key="]), 1, "", error);
+    check(
+        home.run(&["config", "--set-api-key", "", "--path"]),
+        1,
+        "",
+        error,
+    );
+    check(
+        home.run(&["config", "--set-api-key", "", "--clear-api-key"]),
+        1,
+        "",
+        error,
+    );
+    check(home.run(&["config", "--set-api-key", "  "]), 1, "", error);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        r#"{"perplexityApiKey":"original"}"#
+    );
 }

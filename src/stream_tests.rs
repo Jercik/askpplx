@@ -27,7 +27,7 @@ fn separates_events_across_cr_lf_and_utf8_boundaries() {
     assert_eq!(data, ["first\nsecond", "zaż", "last"]);
 }
 
-fn assert_disconnect(body: &str, before: &[&str], after: &[&str]) {
+fn assert_disconnect(body: &str, before: &str, after: &str) {
     use std::cell::Cell;
 
     struct Disconnect<'a>(&'a Cell<bool>);
@@ -40,13 +40,13 @@ fn assert_disconnect(body: &str, before: &[&str], after: &[&str]) {
 
     let disconnected = Cell::new(false);
     let input = body.as_bytes().chain(Disconnect(&disconnected));
-    let mut streamed = Vec::new();
-    let mut drained = Vec::new();
+    let mut streamed = String::new();
+    let mut drained = String::new();
     let error = render(input, Format::Stream, false, |chunk| {
         if disconnected.get() {
-            drained.push(chunk.to_string());
+            drained.push_str(chunk);
         } else {
-            streamed.push(chunk.to_string());
+            streamed.push_str(chunk);
         }
         Ok(())
     })
@@ -66,7 +66,7 @@ fn streams_before_the_next_read_and_resumes_when_an_item_supplies_its_index() {
         "data: {\"type\":\"response.output_text.done\",\"item_id\":\"m\",\"text\":\"Hello\"}\r\r",
         "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"content\":[]}}\r\r"
     );
-    assert_disconnect(body, &["Hel", "lo"], &[]);
+    assert_disconnect(body, "Hello", "");
 }
 
 #[test]
@@ -204,18 +204,18 @@ data: {"type":"response.reasoning.stopped"}
 
 data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"  result  ","annotations":[{"url":"https://a.example"},{"url":"https://b.example"}]}]}}
 
-data: {"type":"response.reasoning.search_results","results":[{"id":3,"title":"A","url":"https://a.example"},{"id":12,"title":"A again","url":"https://a.example"}]}
+data: {"type":"response.reasoning.search_results","results":[{"id":12,"title":"A","url":"https://a.example"},{"id":3,"title":"A again","url":"https://a.example"}]}
 
 data: {"type":"response.completed","response":{"output":[{"type":"finance_results","results":[{"symbol":"A"}]},{"type":"fetch_url_results","contents":[{"title":"B","url":"https://b.example"},{"title":"C","url":"https://c.example"}]}]}}
 
 data: [DONE]"#;
     assert_eq!(
         capture(body, Format::Stream, true).0,
-        "<think>plan search</think>  result  \n\nSources:\n[3] https://a.example\n[12] https://a.example\n- https://b.example\n- https://c.example\n"
+        "<think>plan search</think>  result  \n\nSources:\n[12] https://a.example\n[3] https://a.example\n- https://b.example\n- https://c.example\n"
     );
     assert_eq!(
         capture(body, Format::Text, false).0,
-        "  result  \n\nSources:\n[3] https://a.example\n[12] https://a.example\n- https://b.example\n- https://c.example\n"
+        "  result  \n\nSources:\n[12] https://a.example\n[3] https://a.example\n- https://b.example\n- https://c.example\n"
     );
     let plain: serde_json::Value =
         serde_json::from_str(&capture(body, Format::Json, false).0).unwrap();
@@ -295,7 +295,7 @@ data: {"type":"response.output_text.done","item_id":"m","text":"Hello"}
 data: {"type":"response.output_text.delta","item_id":"n","delta":"!"}
 
 "#;
-    assert_disconnect(body, &["Hello", "!"], &[]);
+    assert_disconnect(body, "Hello!", "");
 }
 
 #[test]
@@ -307,7 +307,7 @@ data: {"type":"response.output_text.done","item_id":"m","text":"B"}
 data: {"type":"response.output_text.delta","item_id":"n","delta":"C"}
 
 "#;
-    assert_disconnect(body, &["A"], &["B", "C"]);
+    assert_disconnect(body, "A", "BC");
 }
 
 #[test]
@@ -319,7 +319,7 @@ data: {"type":"response.output_text.done","item_id":"m","text":"Hello"}
 data: {"type":"response.output_text.delta","item_id":"m","output_index":0,"delta":""}
 
 "#;
-    assert_disconnect(body, &["Hel", "lo"], &[]);
+    assert_disconnect(body, "Hello", "");
 }
 
 #[test]
@@ -365,27 +365,30 @@ data: {"type":"response.completed","response":{"output":[{"type":"message","id":
 
 #[test]
 fn nested_records_require_objects_not_positional_arrays() {
-    for (event, path) in [
-        (
+    assert_eq!(
+        capture(
             r#"data: {"type":"response.completed","response":[[],null,null]}"#,
-            "response",
-        ),
-        (
-            r#"data: {"type":"response.completed","response":{"output":[],"usage":[1,2,null,null,null,null]}}"#,
-            "response.usage",
-        ),
-        (
+            Format::Stream,
+            false
+        )
+        .1
+        .unwrap_err(),
+        "Unexpected event from the Perplexity API: ✖ Invalid input: expected object, received array\n  → at response"
+    );
+    assert_eq!(
+        capture(r#"data: {"type":"response.completed","response":{"output":[],"usage":[1,2,null,null,null,null]}}"#,Format::Stream,false).1.unwrap_err(),
+        "Unexpected event from the Perplexity API: ✖ Invalid input: expected object, received array\n  → at response.usage"
+    );
+    assert_eq!(
+        capture(
             r#"data: {"type":"response.failed","error":["bad"]}"#,
-            "error",
-        ),
-    ] {
-        assert_eq!(
-            capture(event, Format::Stream, false).1.unwrap_err(),
-            format!(
-                "Unexpected event from the Perplexity API: ✖ Invalid input: expected object, received array\n  → at {path}"
-            )
-        );
-    }
+            Format::Stream,
+            false
+        )
+        .1
+        .unwrap_err(),
+        "Unexpected event from the Perplexity API: ✖ Invalid input: expected object, received array\n  → at error"
+    );
 }
 
 #[test]
@@ -398,5 +401,168 @@ data: {"type":"response.completed"}"#;
     assert_eq!(
         capture(body, Format::Stream, false),
         ("Hi!\n".into(), Ok(None))
+    );
+}
+
+#[test]
+fn scalar_events_report_the_received_type() {
+    assert_eq!(
+        capture("data: 5", Format::Text, false).1.unwrap_err(),
+        "Unexpected event from the Perplexity API: ✖ Invalid input: expected object, received number"
+    );
+    assert_eq!(
+        capture(r#"data: "x""#, Format::Json, false).1.unwrap_err(),
+        "Unexpected event from the Perplexity API: ✖ Invalid input: expected object, received string"
+    );
+}
+
+#[test]
+fn answer_text_is_not_reasoning_when_the_stop_event_is_missing() {
+    let delta = r#"data: {"type":"response.reasoning.started","thought":"checking"}
+
+data: {"type":"response.output_text.delta","delta":"Hi"}
+
+data: {"type":"response.completed"}"#;
+    assert_eq!(
+        capture(delta, Format::Stream, true),
+        ("<think>checking</think>Hi\n".into(), Ok(None))
+    );
+    let snapshot = r#"data: {"type":"response.reasoning.started","thought":"checking"}
+
+data: {"type":"response.incomplete","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"Hi"}]}]}}"#;
+    assert_eq!(
+        capture(snapshot, Format::Text, true),
+        (
+            "<think>checking</think>Hi\n".into(),
+            Ok(Some("unknown reason".into()))
+        )
+    );
+}
+
+#[test]
+fn empty_failure_messages_use_the_default_diagnostic() {
+    assert_eq!(
+        capture(
+            r#"data: {"type":"response.failed","error":{"message":""}}"#,
+            Format::Stream,
+            false
+        ),
+        ("".into(), Err("Perplexity response failed".into()))
+    );
+}
+
+#[test]
+fn type_errors_distinguish_numeric_fields_and_array_elements() {
+    assert_eq!(
+        capture(
+            r#"data: {"type":"response.completed","output_index":"0"}"#,
+            Format::Text,
+            false
+        )
+        .1
+        .unwrap_err(),
+        "Unexpected event from the Perplexity API: ✖ Invalid input: expected number, received string\n  → at output_index"
+    );
+    assert_eq!(
+        capture(
+            r#"data: {"type":"response.completed","queries":[5]}"#,
+            Format::Text,
+            false
+        )
+        .1
+        .unwrap_err(),
+        "Unexpected event from the Perplexity API: ✖ Invalid input: expected string, received number\n  → at queries[0]"
+    );
+    assert_eq!(capture(r#"data: {"type":"response.completed","response":{"output":[],"usage":{"output_tokens":5}}}"#, Format::Text,false).1.unwrap_err(),"Unexpected event from the Perplexity API: ✖ Invalid input: expected number, received undefined\n  → at response.usage.input_tokens");
+}
+
+#[test]
+fn empty_reasoning_blocks_do_not_emit_tags() {
+    let body = r#"data: {"type":"response.reasoning.started"}
+
+data: {"type":"response.reasoning.stopped","thought":""}
+
+data: {"type":"response.reasoning.started"}
+
+data: {"type":"response.output_text.delta","delta":"Hi"}
+
+data: {"type":"response.completed"}"#;
+    assert_eq!(
+        capture(body, Format::Stream, true),
+        ("Hi\n".into(), Ok(None))
+    );
+    let (json, result) = capture(body, Format::Json, true);
+    result.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()["text"],
+        "Hi"
+    );
+}
+
+#[test]
+fn the_first_thought_can_arrive_after_reasoning_starts() {
+    let body = r#"data: {"type":"response.reasoning.started"}
+
+data: {"type":"response.reasoning.search_queries","thought":"checking"}
+
+data: {"type":"response.reasoning.stopped"}
+
+data: {"type":"response.completed"}"#;
+    assert_eq!(
+        capture(body, Format::Text, true),
+        ("<think>checking</think>\n".into(), Ok(None))
+    );
+}
+
+#[test]
+fn a_contradictory_snapshot_fails_without_replacing_streamed_text() {
+    let body = r#"data: {"type":"response.output_text.delta","output_index":0,"delta":"cat"}
+
+data: {"type":"response.output_text.done","item_id":"m","text":"car"}
+
+data: {"type":"response.output_text.delta","item_id":"n","delta":"queued"}
+
+data: {"type":"response.completed","response":{"output":[{"type":"message","id":"m"}]}}"#;
+    let error = "The Perplexity API returned conflicting text for the same answer segment";
+    assert_eq!(
+        capture(body, Format::Stream, false),
+        ("cat".into(), Err(error.into()))
+    );
+    assert_eq!(
+        capture(body, Format::Json, false),
+        ("".into(), Err(error.into()))
+    );
+}
+
+#[test]
+fn a_shorter_snapshot_is_not_a_contradiction() {
+    let body = r#"data: {"type":"response.output_text.delta","item_id":"m","delta":"hel"}
+
+data: {"type":"response.output_text.delta","item_id":"m","delta":"lo"}
+
+data: {"type":"response.output_text.done","item_id":"m","text":"hell"}
+
+data: {"type":"response.completed","response":{"output":[{"type":"message","id":"m","content":[{"type":"output_text","text":"hello!"}]}]}}"#;
+    assert_eq!(
+        capture(body, Format::Stream, false),
+        ("hello!\n".into(), Ok(None))
+    );
+}
+
+#[test]
+fn cache_read_cost_allows_null_but_input_cost_requires_a_number_when_present() {
+    let optional = r#"data: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":1,"output_tokens":1,"cost":{"cache_read_cost":null}}}}"#;
+    let (json, result) = capture(optional, Format::Json, false);
+    result.unwrap();
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        report.pointer("/providerMetadata/perplexity/cost/cacheReadCost"),
+        Some(&serde_json::Value::Null)
+    );
+
+    let invalid = r#"data: {"type":"response.completed","response":{"output":[],"usage":{"input_tokens":1,"output_tokens":1,"cost":{"input_cost":null}}}}"#;
+    assert_eq!(
+        capture(invalid, Format::Json, false).1.unwrap_err(),
+        "Unexpected event from the Perplexity API: ✖ Invalid input: expected number, received null\n  → at response.usage.cost.input_cost"
     );
 }

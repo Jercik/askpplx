@@ -28,10 +28,8 @@ jobs:
       (github.event.pull_request.head.repo.full_name == github.repository &&
       toJSON(github.event.pull_request.flow) == '0')
     runs-on: ubuntu-latest
-    # The image bakes the Rust toolchain, clippy and rustfmt, so the job runs
-    # cargo with no setup step: dtolnay/rust-toolchain and `rustup toolchain
-    # install` fetch the channel manifest from static.rust-lang.org even when
-    # the toolchain is installed.
+    # dtolnay/rust-toolchain and `rustup toolchain install` would need static.rust-lang.org
+    # for the channel manifest even with Rust already installed in the image.
     container: code.j4k.dev/j4k-oss/node-rust:26-bookworm
     outputs:
       verified: ${{ steps.verdict.outputs.verified }}
@@ -59,11 +57,10 @@ jobs:
 
       - name: Record the verdict
         id: verdict
-        # A workflow_call job reads success even when this job was skipped, so the release requires this output instead.
+        # Forgejo can report success for a workflow_call even when this job was skipped.
         run: echo "verified=true" >> "$GITHUB_OUTPUT"
 
       - name: Save cargo registry
-        # Last step, so it saves only after the whole job succeeded.
         if: github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:

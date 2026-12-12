@@ -1,7 +1,7 @@
 use serde::{Serialize, Serializer};
 use serde_json::{Number, Value, value::RawValue};
 
-pub fn invalid_type(expected: &str, value: Option<&Value>, path: &str) -> String {
+pub fn invalid_type(expected: &str, value: Option<&Value>, path: Option<&str>) -> String {
     let received = match value {
         None => "undefined",
         Some(Value::Null) => "null",
@@ -12,7 +12,7 @@ pub fn invalid_type(expected: &str, value: Option<&Value>, path: &str) -> String
         Some(Value::Object(_)) => "object",
     };
     let mut msg = format!("✖ Invalid input: expected {expected}, received {received}");
-    if !path.is_empty() {
+    if let Some(path) = path {
         msg.push_str(&format!("\n  → at {path}"));
     }
     msg
@@ -35,7 +35,6 @@ impl Serialize for Pretty<'_> {
             Value::Array(values) => serializer.collect_seq(values.iter().map(Pretty)),
             Value::Object(map) => {
                 let mut fields: Vec<_> = map.iter().collect();
-                // JSON.stringify puts array-index keys first, in numeric order.
                 fields.sort_by_key(|(key, _)| {
                     key.parse::<u32>()
                         .ok()
@@ -49,7 +48,11 @@ impl Serialize for Pretty<'_> {
     }
 }
 
-pub fn syntax(data: &str, error: serde_json::Error) -> String {
+pub fn parse(data: &str) -> Result<Value, String> {
+    serde_json::from_str(data).map_err(|error| syntax(data, error))
+}
+
+fn syntax(data: &str, error: serde_json::Error) -> String {
     let line = error.line();
     let line_start: usize = data
         .split_inclusive('\n')
@@ -136,6 +139,51 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Pretty(&value)).unwrap(),
             r#"{"3":1e-7,"12":1,"cost":0.000001,"other":[1.25,2]}"#
+        );
+    }
+}
+
+#[cfg(test)]
+mod syntax_tests {
+    use super::parse;
+
+    #[test]
+    fn malformed_input_keeps_the_json_parse_diagnostic() {
+        assert_eq!(
+            parse("\"x").unwrap_err(),
+            "Unterminated string in JSON at position 2 (line 1 column 3)"
+        );
+        assert_eq!(
+            parse("{").unwrap_err(),
+            "Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+        );
+        assert_eq!(
+            parse("no").unwrap_err(),
+            "Unexpected token 'o', \"no\" is not valid JSON"
+        );
+        assert_eq!(
+            parse("{x").unwrap_err(),
+            "Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+        );
+        assert_eq!(
+            parse(r#"{"x":1,}"#).unwrap_err(),
+            "Expected double-quoted property name in JSON at position 7 (line 1 column 8)"
+        );
+        assert_eq!(
+            parse("[1").unwrap_err(),
+            "Expected ',' or ']' after array element in JSON at position 2 (line 1 column 3)"
+        );
+        assert_eq!(
+            parse("false!").unwrap_err(),
+            "Unexpected non-whitespace character after JSON at position 5 (line 1 column 6)"
+        );
+        assert_eq!(
+            parse("[1,]").unwrap_err(),
+            "Unexpected token ']', \"[1,]\" is not valid JSON"
+        );
+        assert_eq!(
+            parse("?").unwrap_err(),
+            "Unexpected token '?', \"?\" is not valid JSON"
         );
     }
 }
