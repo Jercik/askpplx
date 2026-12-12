@@ -101,6 +101,12 @@ function createMockDeps(
 }
 
 describe("formatResult", () => {
+  it("preserves indentation and trailing whitespace in plain text", () => {
+    const result = createMockResult({ text: "\tprintf first\n\tprintf second \n", sources: [] });
+
+    expect(formatResult(result, { json: false })).toBe("\tprintf first\n\tprintf second \n");
+  });
+
   it("returns text with sources when json is false", () => {
     const result = createMockResult({ text: "Hello world" });
 

@@ -55,7 +55,7 @@ export function formatResult(result: AskPerplexityResult, options: FormatOptions
     );
   }
 
-  return result.text.trim() + formatSources(result.sources);
+  return result.text + formatSources(result.sources);
 }
 
 export async function runCli(
