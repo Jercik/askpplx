@@ -9,7 +9,7 @@ import {
 } from "./agent-event-schema.js";
 import type { PerplexityPart } from "./perplexity-result.js";
 import { createSourceCollector } from "./source-collector.js";
-import { createTextTracker, type TextLocation } from "./text-tracker.js";
+import { trackText, type TextItem, type TextEvent } from "./text-tracker.js";
 import {
   convertProviderMetadata,
   convertUsage,
@@ -25,28 +25,9 @@ function parseOrThrow<Schema extends z.ZodType>(schema: Schema, value: unknown):
   return parsed.data;
 }
 
-function* textPart(text: string | undefined): Generator<PerplexityPart> {
-  if (text !== undefined) {
-    yield { type: "text-delta", text };
-  }
-}
-
-function locationOf(event: {
-  item_id?: string | null;
-  output_index?: number | null;
-  content_index?: number | null;
-}): TextLocation {
-  return {
-    itemId: event.item_id,
-    outputIndex: event.output_index,
-    contentIndex: event.content_index,
-  };
-}
-
 export async function* interpretAgentEvents(
   events: AsyncIterable<unknown>,
 ): AsyncGenerator<PerplexityPart> {
-  const texts = createTextTracker();
   const sources = createSourceCollector();
   const searchQueries: string[] = [];
   let activeReasoning = false;
@@ -62,12 +43,13 @@ export async function* interpretAgentEvents(
     }
   }
 
-  function* finishItem(item: OutputItem, outputIndex?: number | null): Generator<PerplexityPart> {
+  function finishItem(item: OutputItem, outputIndex: number | null | undefined): TextItem {
+    const updates: TextItem["updates"] = [];
     if (item.type === "message") {
       const message = parseOrThrow(messageItemSchema, item);
       for (const [contentIndex, part] of (message.content ?? []).entries()) {
         if (part.type === "output_text") {
-          yield* textPart(texts.finish({ itemId: item.id, outputIndex, contentIndex }, part.text));
+          updates.push({ type: "snapshot", contentIndex, text: part.text });
         }
         for (const annotation of part.annotations ?? []) {
           if (annotation.url !== undefined) {
@@ -94,91 +76,100 @@ export async function* interpretAgentEvents(
         sources.add(fetchedPageSource(page));
       }
     }
+    return { itemId: item.id, outputIndex, updates };
   }
 
-  function* thought(text?: string | null): Generator<PerplexityPart> {
+  function* thought(text?: string | null): Generator<TextEvent> {
     if (activeReasoning && text) {
       yield { type: "reasoning-delta", text };
     }
   }
 
-  for await (const raw of events) {
-    const event = parseOrThrow(eventSchema, raw);
-
-    switch (event.type) {
-      case "response.output_text.delta": {
-        if (event.delta) {
-          yield* textPart(texts.delta(locationOf(event), event.delta));
+  async function* decodeEvents(): AsyncGenerator<TextEvent> {
+    for await (const raw of events) {
+      const event = parseOrThrow(eventSchema, raw);
+      switch (event.type) {
+        case "response.output_text.delta":
+        case "response.output_text.done": {
+          const contentIndex = event.content_index ?? 0;
+          const updates: TextItem["updates"] = [];
+          if (event.type === "response.output_text.done") {
+            updates.push({ type: "snapshot", contentIndex, text: event.text });
+          } else if (event.delta) {
+            updates.push({ type: "delta", contentIndex, text: event.delta });
+          }
+          yield {
+            type: "text",
+            items: [{ itemId: event.item_id, outputIndex: event.output_index, updates }],
+          };
+          break;
         }
-        break;
-      }
-      case "response.output_text.done": {
-        yield* textPart(texts.finish(locationOf(event), event.text));
-        break;
-      }
-      case "response.reasoning.started": {
-        if (activeReasoning) {
-          yield { type: "reasoning-end" };
+        case "response.reasoning.started": {
+          if (activeReasoning) {
+            yield { type: "reasoning-end" };
+          }
+          activeReasoning = true;
+          yield { type: "reasoning-start" };
+          yield* thought(event.thought);
+          break;
         }
-        activeReasoning = true;
-        yield { type: "reasoning-start" };
-        yield* thought(event.thought);
-        break;
-      }
-      case "response.reasoning.search_queries": {
-        yield* thought(event.thought);
-        collectQueries(event.queries);
-        break;
-      }
-      case "response.reasoning.fetch_url_queries": {
-        yield* thought(event.thought);
-        break;
-      }
-      case "response.reasoning.search_results": {
-        yield* thought(event.thought);
-        for (const result of event.results ?? []) {
-          sources.add(searchResultSource(result));
+        case "response.reasoning.search_queries": {
+          yield* thought(event.thought);
+          collectQueries(event.queries);
+          break;
         }
-        break;
-      }
-      case "response.reasoning.fetch_url_results": {
-        yield* thought(event.thought);
-        for (const page of event.contents ?? []) {
-          sources.add(fetchedPageSource(page));
+        case "response.reasoning.fetch_url_queries": {
+          yield* thought(event.thought);
+          break;
         }
-        break;
-      }
-      case "response.reasoning.stopped": {
-        yield* thought(event.thought);
-        if (activeReasoning) {
-          activeReasoning = false;
-          yield { type: "reasoning-end" };
+        case "response.reasoning.search_results": {
+          yield* thought(event.thought);
+          for (const result of event.results ?? []) {
+            sources.add(searchResultSource(result));
+          }
+          break;
         }
-        break;
-      }
-      case "response.output_item.done": {
-        if (event.item) {
-          yield* finishItem(event.item, event.output_index);
+        case "response.reasoning.fetch_url_results": {
+          yield* thought(event.thought);
+          for (const page of event.contents ?? []) {
+            sources.add(fetchedPageSource(page));
+          }
+          break;
         }
-        break;
-      }
-      case "response.completed":
-      case "response.incomplete": {
-        for (const [outputIndex, item] of (event.response?.output ?? []).entries()) {
-          yield* finishItem(item, outputIndex);
+        case "response.reasoning.stopped": {
+          yield* thought(event.thought);
+          if (activeReasoning) {
+            activeReasoning = false;
+            yield { type: "reasoning-end" };
+          }
+          break;
         }
-        usage = event.response?.usage;
-        if (event.type === "response.incomplete") {
-          incompleteReason = event.response?.incomplete_details?.reason ?? "unknown reason";
+        case "response.output_item.done": {
+          if (event.item) {
+            yield { type: "text", items: [finishItem(event.item, event.output_index)] };
+          }
+          break;
         }
-        completed = true;
-        break;
-      }
-      case "response.failed": {
-        throw new Error(event.error?.message ?? "Perplexity response failed");
+        case "response.completed":
+        case "response.incomplete": {
+          yield {
+            type: "complete",
+            items: (event.response?.output ?? []).map((item, index) => finishItem(item, index)),
+          };
+          usage = event.response?.usage;
+          if (event.type === "response.incomplete") {
+            incompleteReason = event.response?.incomplete_details?.reason ?? "unknown reason";
+          }
+          completed = true;
+          break;
+        }
+        case "response.failed": {
+          throw new Error(event.error?.message ?? "Perplexity response failed");
+        }
       }
     }
   }
+  yield* trackText(decodeEvents());
 
   if (!completed) {
     throw new Error("The Perplexity API ended the response before it completed");

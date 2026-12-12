@@ -1,12 +1,27 @@
-export interface TextLocation {
-  itemId?: string | null;
-  outputIndex?: number | null;
-  contentIndex?: number | null;
+import type { PerplexityPart } from "./perplexity-result.js";
+
+type Reasoning = Extract<PerplexityPart, { type: `reasoning-${string}` }>;
+
+interface Location {
+  itemId: string | null | undefined;
+  outputIndex: number | null | undefined;
 }
+
+type Update =
+  | { type: "delta"; contentIndex: number; text: string }
+  | { type: "snapshot"; contentIndex: number; text: string | null | undefined };
+
+export interface TextItem extends Location {
+  updates: Update[];
+}
+
+export type TextEvent = Reasoning | { type: "text" | "complete"; items: TextItem[] };
+
+type MessageKey = string | number | undefined;
 
 interface TrackedText {
   chunks: { order: number; text: string }[];
-  ended: boolean;
+  deltasEnded: boolean;
 }
 
 function emittedText(state: TrackedText | undefined): string {
@@ -16,91 +31,102 @@ function emittedText(state: TrackedText | undefined): string {
     .join("");
 }
 
-export function createTextTracker() {
-  const texts = new Map<string, TrackedText>();
+export async function* trackText(events: AsyncIterable<TextEvent>): AsyncGenerator<PerplexityPart> {
+  const byContent = new Map<number, Map<MessageKey, TrackedText>>();
+  const itemIds = new Map<number, string>();
+  const pending: (Reasoning | (Location & Update))[] = [];
   let chunkCount = 0;
-  const itemIdsByOutputIndex = new Map<number, string>();
 
-  function rememberItemId({ itemId, outputIndex }: TextLocation): void {
-    if (
-      itemId === undefined ||
-      itemId === null ||
-      outputIndex === undefined ||
-      outputIndex === null ||
-      itemIdsByOutputIndex.has(outputIndex)
-    ) {
+  function link({ itemId, outputIndex }: Location): void {
+    if (typeof itemId !== "string" || typeof outputIndex !== "number" || itemIds.has(outputIndex)) {
       return;
     }
-    itemIdsByOutputIndex.set(outputIndex, itemId);
-    const indexKey = String(outputIndex);
-    const moved = [...texts].filter(([key]) => key === indexKey || key.startsWith(`${indexKey}:`));
-    for (const [key, state] of moved) {
-      texts.delete(key);
-      const target = itemId + key.slice(indexKey.length);
-      const existing = texts.get(target);
-      texts.set(
-        target,
-        existing
-          ? {
-              chunks: [...state.chunks, ...existing.chunks],
-              ended: state.ended || existing.ended,
-            }
-          : state,
-      );
-    }
-  }
-
-  function resolveId({ itemId, outputIndex, contentIndex }: TextLocation): string {
-    const knownItemId =
-      outputIndex === undefined || outputIndex === null
-        ? undefined
-        : itemIdsByOutputIndex.get(outputIndex);
-    const id = itemId ?? knownItemId ?? String(outputIndex ?? "text");
-    return contentIndex === undefined || contentIndex === null || contentIndex === 0
-      ? id
-      : `${id}:${String(contentIndex)}`;
-  }
-
-  function idOf(location: TextLocation): string {
-    rememberItemId(location);
-    return resolveId(location);
-  }
-
-  function append(id: string, delta: string): string | undefined {
-    let state = texts.get(id);
-    if (state?.ended) {
-      return undefined;
-    }
-    if (!state) {
-      state = { chunks: [], ended: false };
-      texts.set(id, state);
-    }
-    state.chunks.push({ order: chunkCount, text: delta });
-    chunkCount += 1;
-    return delta;
-  }
-
-  return {
-    delta(location: TextLocation, delta: string): string | undefined {
-      return append(idOf(location), delta);
-    },
-
-    finish(location: TextLocation, text?: string | null): string | undefined {
-      const id = idOf(location);
-      const state = texts.get(id);
-      if (state?.ended) {
-        return undefined;
+    itemIds.set(outputIndex, itemId);
+    for (const texts of byContent.values()) {
+      const indexed = texts.get(outputIndex);
+      if (!indexed) {
+        continue;
       }
-      const emitted = emittedText(state);
-      const missing =
-        text && text.startsWith(emitted) && text.length > emitted.length
-          ? append(id, text.slice(emitted.length))
-          : undefined;
-      const finalState = texts.get(id);
-      if (finalState) {
-        finalState.ended = true;
+      texts.delete(outputIndex);
+      const existing = texts.get(itemId);
+      if (existing) {
+        indexed.chunks = indexed.chunks.concat(existing.chunks);
+        indexed.deltasEnded ||= existing.deltasEnded;
       }
-      return missing;
-    },
-  };
+      texts.set(itemId, indexed);
+    }
+  }
+
+  function* drain(final: boolean): Generator<PerplexityPart> {
+    let ready = 0;
+    for (const update of pending) {
+      if (update.type !== "delta" && update.type !== "snapshot") {
+        ready += 1;
+        yield update;
+        continue;
+      }
+      const { itemId, outputIndex, contentIndex } = update;
+      const key =
+        itemId ??
+        (typeof outputIndex === "number" ? (itemIds.get(outputIndex) ?? outputIndex) : undefined);
+      const texts = byContent.get(contentIndex) ?? new Map<MessageKey, TrackedText>();
+      if (
+        !final &&
+        update.type === "snapshot" &&
+        typeof key === "string" &&
+        !itemIds.values().some((id) => id === key) &&
+        texts.keys().some((id) => typeof id === "number")
+      ) {
+        break;
+      }
+      ready += 1;
+      const state = texts.get(key);
+      let chunk: string | undefined;
+      if (update.type === "delta") {
+        if (!state?.deltasEnded) {
+          chunk = update.text;
+        }
+      } else {
+        const emitted = emittedText(state);
+        if (update.text?.startsWith(emitted)) {
+          chunk = update.text.slice(emitted.length);
+        }
+      }
+      if (!state && !chunk) {
+        continue;
+      }
+      const current = state ?? { chunks: [], deltasEnded: false };
+      byContent.set(contentIndex, texts);
+      texts.set(key, current);
+      if (update.type === "snapshot") {
+        current.deltasEnded = true;
+      }
+      if (chunk) {
+        current.chunks.push({ order: chunkCount, text: chunk });
+        chunkCount += 1;
+        yield { type: "text-delta", text: chunk };
+      }
+    }
+    pending.splice(0, ready);
+  }
+
+  try {
+    for await (const event of events) {
+      if ("items" in event) {
+        for (const item of event.items) {
+          link(item);
+          for (const update of item.updates) {
+            pending.push({ itemId: item.itemId, outputIndex: item.outputIndex, ...update });
+          }
+        }
+      } else {
+        pending.push(event);
+      }
+      yield* drain(event.type === "complete");
+    }
+  } catch (error) {
+    yield* drain(true);
+    throw error;
+  }
+  yield* drain(true);
 }
