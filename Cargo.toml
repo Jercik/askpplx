@@ -1,0 +1,32 @@
+[package]
+name = "askpplx"
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.90.0"
+description = "Minimal Unix-style CLI for querying Perplexity."
+license = "MIT"
+repository = "https://code.j4k.dev/j4k-oss/askpplx"
+readme = "README.md"
+publish = false
+
+[package.metadata.j4k]
+release-platform = ["darwin", "linux-gnu"]
+
+[dependencies]
+httpdate = "1"
+indexmap = { version = "2", features = ["serde"] }
+ryu-js = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
+serde_path_to_error = "0.1"
+strsim = "0.11"
+tempfile = "3"
+terminal_size = "0.4"
+ureq = { version = "~3.5.2", default-features = false, features = ["rustls", "gzip"] }
+url = "2"
+
+[dev-dependencies]
+tiny_http = "0.12"
+
+[lints.rust]
+unsafe_code = "forbid"

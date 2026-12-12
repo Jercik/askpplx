@@ -13,7 +13,26 @@ Source: https://code.j4k.dev/j4k-oss/askpplx. github.com/Jercik/askpplx is a rea
 
 ## Installation
 
-`askpplx` is published only as `@j4k-oss/askpplx` on the `code.j4k.dev` registry, which reads anonymously. The unscoped `askpplx` on npmjs.org is deprecated and gets no updates.
+Download the archive for your platform from [Releases](https://code.j4k.dev/j4k-oss/askpplx/releases) and extract `askpplx` to a directory on your `PATH`. The binaries run on Apple Silicon Macs and on Linux with glibc (x86-64 or arm64). They don't need Node.js.
+
+To build from source, install Rust, check out the release you want, and run:
+
+```sh
+cargo install --locked --path .
+```
+
+### Homebrew
+
+On an Apple Silicon Mac, remove any global npm installation first so you don't have two copies on your `PATH`.
+
+```sh
+brew tap j4k-oss/tools https://code.j4k.dev/j4k-oss/homebrew-tools.git
+brew install j4k-oss/tools/askpplx
+```
+
+### npm
+
+You can also install `askpplx` as `@j4k-oss/askpplx` on the `code.j4k.dev` registry, which reads anonymously. The unscoped `askpplx` on npmjs.org is deprecated and gets no updates.
 
 Without a registry mapping, `npm` looks on npmjs.org, finds nothing, and fails with a 404, so map the scope to `code.j4k.dev`. Do it once in `~/.npmrc`:
 
@@ -50,7 +69,7 @@ The examples below run the globally installed `askpplx`.
 
 ## Setup
 
-Provide your Perplexity API key via environment variable or persistent storage:
+Set `PERPLEXITY_API_KEY` or store your key locally. An environment variable overrides the stored key, even when empty. Run `askpplx config --path` to see the file location.
 
 ```bash
 # Option 1: Environment variable
