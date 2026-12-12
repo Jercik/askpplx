@@ -154,13 +154,14 @@ describe("interpretAgentEvents", () => {
       { type: "response.completed", response: { output: [] } },
     ]).then((parts) => parts.filter((part) => part.type === "finish"));
 
-    expect(finish?.type === "finish" ? finish.result.sources : []).toMatchObject([
+    expect(finish?.result.sources).toMatchObject([
       {
         url: "https://bun.example/blog",
         providerMetadata: { perplexity: { resultId: 3, snippet: "fast" } },
       },
-      { url: "https://other.example/page" },
+      { id: "https://other.example/page", url: "https://other.example/page" },
     ]);
+    expect(finish?.result.sources[1]).not.toHaveProperty("providerMetadata.perplexity.resultId");
   });
 
   it("reports why an incomplete response stopped", async () => {
@@ -291,11 +292,11 @@ describe("interpretAgentEvents", () => {
   });
 
   it("streams a completion immediately after an empty indexed delta", async () => {
-    const stop = new Error("Read past the completion");
+    let requestedNextEvent = false;
     async function* events() {
       yield { type: "response.output_text.delta", output_index: 0, delta: "" };
       yield { type: "response.output_text.done", item_id: "m1", text: "Hello" };
-      throw stop;
+      requestedNextEvent = true;
     }
 
     const parts = interpretAgentEvents(events());
@@ -303,16 +304,17 @@ describe("interpretAgentEvents", () => {
       done: false,
       value: { type: "text-delta", text: "Hello" },
     });
+    expect(requestedNextEvent).toBe(false);
     await parts.return(undefined);
   });
 
   it("uses the mapping in an empty delta to release the pending suffix", async () => {
-    const stop = new Error("Read past the mapping");
+    let requestedNextEvent = false;
     async function* events() {
       yield { type: "response.output_text.delta", output_index: 0, delta: "Hel" };
       yield { type: "response.output_text.done", item_id: "m1", text: "Hello" };
       yield { type: "response.output_text.delta", output_index: 0, item_id: "m1", delta: "" };
-      throw stop;
+      requestedNextEvent = true;
     }
 
     const parts = interpretAgentEvents(events());
@@ -322,6 +324,7 @@ describe("interpretAgentEvents", () => {
     await expect(parts.next()).resolves.toMatchObject({
       value: { type: "text-delta", text: "lo" },
     });
+    expect(requestedNextEvent).toBe(false);
     await parts.return(undefined);
   });
 
@@ -329,24 +332,26 @@ describe("interpretAgentEvents", () => {
     const failure = new Error("Connection interrupted");
     async function* events() {
       yield { type: "response.output_text.delta", output_index: 0, delta: "A" };
-      yield { type: "response.output_text.done", item_id: "m1", text: null };
-      yield { type: "response.output_text.delta", item_id: "m2", delta: "B" };
+      yield { type: "response.output_text.done", item_id: "m1", text: "B" };
+      yield { type: "response.output_text.delta", item_id: "m2", delta: "C" };
       throw failure;
     }
 
     const parts = interpretAgentEvents(events());
     await expect(parts.next()).resolves.toMatchObject({ value: { type: "text-delta", text: "A" } });
     await expect(parts.next()).resolves.toMatchObject({ value: { type: "text-delta", text: "B" } });
+    await expect(parts.next()).resolves.toMatchObject({ value: { type: "text-delta", text: "C" } });
     await expect(parts.next()).rejects.toBe(failure);
   });
 
   it("streams the missing suffix as soon as the item supplies the index", async () => {
+    let requestedNextEvent = false;
     const item = { type: "message", id: "m1", content: [{ type: "output_text", text: "Hello" }] };
     async function* events() {
       yield { type: "response.output_text.delta", output_index: 0, delta: "Hel" };
-      yield { type: "response.output_text.done", item_id: "m1", text: null };
+      yield { type: "response.output_text.done", item_id: "m1", text: "Hello" };
       yield { type: "response.output_item.done", output_index: 0, item };
-      throw new Error("Read past the event that identified the message");
+      requestedNextEvent = true;
     }
 
     const parts = interpretAgentEvents(events());
@@ -358,6 +363,7 @@ describe("interpretAgentEvents", () => {
       done: false,
       value: { type: "text-delta", text: "lo" },
     });
+    expect(requestedNextEvent).toBe(false);
     await parts.return(undefined);
   });
 
@@ -389,7 +395,7 @@ describe("interpretAgentEvents", () => {
     ]);
   });
 
-  it("recovers a suffix from an incomplete response when text.done omitted the text", async () => {
+  it("recovers a suffix from an incomplete response when `response.output_text.done` omitted the text", async () => {
     const item = { type: "message", id: "m1", content: [{ type: "output_text", text: "Hello" }] };
     const parts = await interpret([
       { type: "response.output_text.delta", output_index: 0, delta: "Hel" },
@@ -407,7 +413,7 @@ describe("interpretAgentEvents", () => {
     ]);
   });
 
-  it("recovers the item suffix once after text.done with null text", async () => {
+  it("recovers the item suffix once after `response.output_text.done` with null text", async () => {
     const item = { type: "message", id: "m1", content: [{ type: "output_text", text: "Hello" }] };
     const parts = await interpret([
       { type: "response.output_text.delta", output_index: 0, delta: "Hel" },
@@ -422,7 +428,7 @@ describe("interpretAgentEvents", () => {
     ]);
   });
 
-  it("ignores late deltas but accepts a longer snapshot after text.done", async () => {
+  it("ignores late deltas but accepts a longer snapshot after `response.output_text.done`", async () => {
     const item = { type: "message", id: "m1", content: [{ type: "output_text", text: "Hello" }] };
     const parts = await interpret([
       { type: "response.output_text.delta", output_index: 0, delta: "Hel" },
@@ -434,6 +440,74 @@ describe("interpretAgentEvents", () => {
     expect(parts.filter((part) => part.type === "text-delta")).toStrictEqual([
       { type: "text-delta", text: "Hel" },
       { type: "text-delta", text: "lo" },
+    ]);
+  });
+
+  it("ignores a late first delta after `response.output_text.done` with null text", async () => {
+    const item = { type: "message", id: "m1", content: [{ type: "output_text", text: "Hello" }] };
+    const parts = await interpret([
+      { type: "response.output_text.done", item_id: "m1", text: null },
+      { type: "response.output_text.delta", item_id: "m1", delta: "!" },
+      { type: "response.completed", response: { output: [item] } },
+    ]);
+
+    expect(parts.filter((part) => part.type === "text-delta")).toStrictEqual([
+      { type: "text-delta", text: "Hello" },
+    ]);
+  });
+
+  it("matches an index-only completion to text streamed under the message ID", async () => {
+    const item = { type: "message", id: "m1", content: [{ type: "output_text", text: "Hello" }] };
+    const parts = await interpret([
+      { type: "response.output_text.delta", item_id: "m1", delta: "Hel" },
+      { type: "response.output_text.done", output_index: 0, text: "Hello" },
+      { type: "response.completed", response: { output: [item] } },
+    ]);
+
+    expect(parts.filter((part) => part.type === "text-delta")).toStrictEqual([
+      { type: "text-delta", text: "Hel" },
+      { type: "text-delta", text: "lo" },
+    ]);
+  });
+
+  it.each([
+    { completion: { item_id: "m1" }, late: { output_index: 0 } },
+    { completion: { output_index: 0 }, late: { item_id: "m1" } },
+  ])(
+    "ignores a late chunk identified by $late after an empty completion identified by $completion",
+    async ({ completion, late }) => {
+      const item = { type: "message", id: "m1", content: [{ type: "output_text", text: "Hello" }] };
+      const parts = await interpret([
+        { type: "response.output_text.done", ...completion, text: null },
+        { type: "response.output_text.delta", ...late, delta: "!" },
+        { type: "response.completed", response: { output: [item] } },
+      ]);
+
+      expect(parts.filter((part) => part.type === "text-delta")).toStrictEqual([
+        { type: "text-delta", text: "Hello" },
+      ]);
+    },
+  );
+
+  it("keeps a numeric message ID separate from another message's output index", async () => {
+    const parts = await interpret([
+      { type: "response.output_text.done", item_id: "0", text: null },
+      { type: "response.output_text.delta", output_index: 0, delta: "First" },
+      { type: "response.output_text.delta", item_id: "0", content_index: 1, delta: "Second" },
+      {
+        type: "response.completed",
+        response: {
+          output: [
+            { type: "message", id: "m1" },
+            { type: "message", id: "0" },
+          ],
+        },
+      },
+    ]);
+
+    expect(parts.filter((part) => part.type === "text-delta")).toStrictEqual([
+      { type: "text-delta", text: "First" },
+      { type: "text-delta", text: "Second" },
     ]);
   });
 
