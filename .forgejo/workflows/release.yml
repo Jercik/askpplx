@@ -153,13 +153,13 @@ jobs:
               const sha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
               if (!sha.test(commit)) return { problem: "The release commit ID is missing or malformed." };
               if (row.extra !== undefined) {
-                return { problem: "Expected git ls-remote to return a " + commit.length + "-character lowercase hex object ID and " + ref + " with no extra fields (found extra fields)." };
+                return { problem: "git ls-remote returned extra fields for " + ref + " (expected a " + commit.length + "-character lowercase hex object ID)." };
               }
               if (row.object.length !== commit.length) {
-                return { problem: "Expected git ls-remote to return a " + commit.length + "-character lowercase hex object ID for " + ref + " (got wrong length)." };
+                return { problem: "git ls-remote returned an object ID of the wrong length for " + ref + " (expected " + commit.length + " characters)." };
               }
               if (!sha.test(row.object)) {
-                return { problem: "Expected git ls-remote to return a " + commit.length + "-character lowercase hex object ID for " + ref + " (got non-lowercase or non-hex characters)." };
+                return { problem: "git ls-remote returned non-lowercase or non-hex object ID characters for " + ref + " (expected a " + commit.length + "-character lowercase hex object ID)." };
               }
               return { tip: row.object };
             }
@@ -281,7 +281,7 @@ jobs:
           TEST_VERIFIED: ${{ needs.test.outputs.verified }}
         run: |
           if [ "$LINT_VERIFIED" != true ] || [ "$TEST_VERIFIED" != true ]; then
-            echo "::error::lint.yml and test.yml must both return verified='true' (lint: '${LINT_VERIFIED}', test: '${TEST_VERIFIED}'). For each empty verdict, check whether the corresponding lint or test job ran. If the output definitions don't match what release.yml expects, regenerate these workflows together."
+            echo "::error::lint.yml and test.yml must return verified='true' (lint: '${LINT_VERIFIED}', test: '${TEST_VERIFIED}'). For each empty verdict, check whether the corresponding lint or test job ran. If the output definitions don't match what release.yml expects, regenerate these workflows together."
             exit 1
           fi
 
@@ -570,7 +570,7 @@ jobs:
             curl -sS --max-time 300 -o "$body" -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "$@"
           }
           draft_id() {
-            node --input-type=module - "$body" "$tag" <<'EOF'
+            node --input-type=module - "$1" "$2" "${3:-lookup}" <<'EOF'
           import { readFileSync } from "node:fs";
 
           function validateReleaseIdentity(release, tag) {
@@ -599,10 +599,16 @@ jobs:
             return release;
           }
 
-          const [, , body, tag] = process.argv;
+          const [, , body, tag, phase] = process.argv;
           try {
             const release = parseRelease(readFileSync(body, "utf8"), tag);
-            if (!release.draft) throw new Error(tag + " already has a published release.");
+            if (!release.draft) {
+              throw new Error(
+                phase === "create"
+                  ? "Creating the draft release for " + tag + " returned an unexpectedly published release."
+                  : tag + " already has a published release.",
+              );
+            }
             console.log(release.id);
           } catch (error) {
             console.error("::error::" + error.message);
@@ -619,7 +625,7 @@ jobs:
             404) ;;
             200)
               # Checking Git tags alone would miss an untagged draft left by a failed upload.
-              stale="$(draft_id)"
+              stale="$(draft_id "$body" "$tag" lookup)"
               status="$(request -X DELETE "$api/$stale")"
               [ "$status" = 204 ] || refuse "Deleting the stale draft release $stale for $tag" "$status"
               echo "Deleted the stale draft release $stale for $tag."
@@ -629,7 +635,7 @@ jobs:
           payload="$(jq -n --arg tag "$tag" --arg sha "$SHA" '{tag_name: $tag, target_commitish: $sha, name: $tag, draft: true}')"
           status="$(request -X POST -H 'Content-Type: application/json' --data "$payload" "$api")"
           [ "$status" = 201 ] || refuse "Creating the draft release for $tag" "$status"
-          id="$(draft_id)"
+          id="$(draft_id "$body" "$tag" create)"
           for asset in "$ASSETS"/*; do
             name="${asset##*/}"
             status="$(request -X POST -F "attachment=@$asset" "$api/$id/assets?name=$name")"
