@@ -1,5 +1,5 @@
 ---
-# Generated file. Edit the source template instead.
+# Generated file. Regeneration overwrites direct edits; edit the source template instead.
 name: Release
 
 on:
@@ -121,6 +121,16 @@ jobs:
             return 0;
           }
 
+          function validateReleaseIdentity(release, tag) {
+            if (typeof release?.draft !== "boolean") {
+              throw new Error("The release API did not return a boolean draft field for " + tag + ".");
+            }
+            if (release.tag_name !== tag) {
+              throw new Error("The release API did not return the expected tag " + tag + ".");
+            }
+          }
+
+
           function parseRemoteRefs(output) {
             const branches = [];
             const versionTags = [];
@@ -219,19 +229,24 @@ jobs:
             if (release.status !== 200) {
               fail("Reading the release for " + tag + " answered HTTP " + release.status + ".");
             }
-            if (typeof release.body?.draft !== "boolean") {
-              fail("Could not determine the draft/published status of the release for " + tag + " from the release response (draft: " + JSON.stringify(release.body?.draft) + ").");
+            try {
+              validateReleaseIdentity(release.body, tag);
+            } catch (error) {
+              fail(error.message);
             }
             if (release.body.draft) {
               fail(tag + " is tagged but its release is not published (draft: " + JSON.stringify(release.body.draft) + "). Publish it, or raise the version in Cargo.toml above " + version + ".");
             }
-            console.log(tag + " is already released; nothing to release.");
+            const npmNote = process.env.PUBLISHES_NPM === "true"
+              ? " npm publication depends on the registry check."
+              : "";
+            console.log(tag + " is already published on Forgejo." + npmNote);
             const commit = process.env.GITHUB_SHA;
             const { tip, problem } = branchTip(process.env.GITHUB_REF, commit);
             if (problem) {
-              console.log("Keeping checks enabled: " + problem);
+              console.warn("Keeping checks enabled: " + problem);
             } else if (tip !== commit) {
-              console.log("Skipping lint and tests for " + commit + ": branch tip is " + tip + ".");
+              console.log("Skipping lint and Cargo tests for " + commit + ": branch tip is " + tip + ".");
               appendFileSync(outputFile, "skip_checks=true\n");
             }
           } else {
@@ -558,6 +573,15 @@ jobs:
             node --input-type=module - "$body" "$tag" <<'EOF'
           import { readFileSync } from "node:fs";
 
+          function validateReleaseIdentity(release, tag) {
+            if (typeof release?.draft !== "boolean") {
+              throw new Error("The release API did not return a boolean draft field for " + tag + ".");
+            }
+            if (release.tag_name !== tag) {
+              throw new Error("The release API did not return the expected tag " + tag + ".");
+            }
+          }
+
           function parseRelease(text, tag) {
             let release;
             try {
@@ -568,12 +592,7 @@ jobs:
             } catch {
               throw new Error("The release API returned invalid JSON for " + tag + ".");
             }
-            if (typeof release?.draft !== "boolean") {
-              throw new Error("The release API did not return a boolean draft field for " + tag + ".");
-            }
-            if (release.tag_name !== tag) {
-              throw new Error("The release API did not return the expected tag " + tag + ".");
-            }
+            validateReleaseIdentity(release, tag);
             if (!release.id) {
               throw new Error("The release API did not return a valid release ID for " + tag + ".");
             }
