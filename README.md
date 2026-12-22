@@ -13,9 +13,11 @@ Source: https://code.j4k.dev/j4k-oss/askpplx. github.com/Jercik/askpplx is a rea
 
 ## Installation
 
-Download the archive for your platform from [Releases](https://code.j4k.dev/j4k-oss/askpplx/releases) and extract `askpplx` to a directory on your `PATH`. The binaries run on Apple Silicon Macs and on Linux with glibc (x86-64 or arm64). They don't need Node.js.
+Download the archive for your platform from [Releases](https://code.j4k.dev/j4k-oss/askpplx/releases).
 
-On Linux, compare the hash from `sha256sum <archive>` with the matching line in `sha256sums.txt`. The manifest lists each archive under a subdirectory, so `sha256sum -c` won't find archives downloaded alongside it.
+To verify a Linux archive, save it beside the release's `sha256sums.txt`, run `sha256sum --check --ignore-missing sha256sums.txt` there and check that your archive is marked `OK`. For version 3.0.1 or earlier, that command reports `no file was verified`. Compare the hash that `sha256sum <archive>` prints with the one on the archive's line in `sha256sums.txt` instead.
+
+Then extract `askpplx` to a directory on your `PATH`. The binaries run on Apple Silicon Macs and on Linux with glibc (x86-64 or arm64). They don't need Node.js.
 
 To build from source, install Rust, check out the release you want, and run:
 
