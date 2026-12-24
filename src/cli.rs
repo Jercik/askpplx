@@ -110,7 +110,7 @@ const VERSION: Flag = Flag::new(
     Some("-V"),
     "--version",
     None,
-    Description::Text("output the version number"),
+    Description::Text("Output the version number"),
 );
 const MODEL: Flag = Flag::new(Some("-m"), "--model", Some("<model>"), Description::Model);
 const SYSTEM: Flag = Flag::new(
@@ -154,7 +154,7 @@ const HELP: Flag = Flag::new(
     Some("-h"),
     "--help",
     None,
-    Description::Text("display help for command"),
+    Description::Text("Display help for command"),
 );
 const SET: Flag = Flag::new(
     None,
@@ -206,7 +206,7 @@ pub fn help(masked: Result<Option<String>, ()>) -> String {
     let requires = match masked {
         Err(()) => "Requires: PERPLEXITY_API_KEY (configuration unavailable)".into(),
         Ok(Some(key)) => format!("Requires: PERPLEXITY_API_KEY (configured: {key})"),
-        Ok(None) => "Requires:\n  - PERPLEXITY_API_KEY - MISSING! Set PERPLEXITY_API_KEY=<token> or run: askpplx config --set-api-key <token>\n    If PERPLEXITY_API_KEY is empty, unset it to use a stored key.".into(),
+        Ok(None) => "Requires:\n  - PERPLEXITY_API_KEY - MISSING! Set PERPLEXITY_API_KEY=<key> or run: askpplx config --set-api-key <key>\n    If PERPLEXITY_API_KEY is empty, unset it to use a stored key.".into(),
     };
     let width = terminal_size_of(io::stdout()).map_or(80, |(w, _)| usize::from(w.0));
     let mut output = format!(
