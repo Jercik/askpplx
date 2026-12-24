@@ -20,7 +20,10 @@ pub fn invalid_type(expected: &str, value: Option<&Value>, path: Option<&str>) -
 
 pub fn number(n: &Number) -> String {
     ryu_js::Buffer::new()
-        .format_finite(n.as_f64().unwrap())
+        .format_finite(
+            n.as_f64()
+                .expect("a number without arbitrary precision converts to f64"),
+        )
         .into()
 }
 
@@ -30,7 +33,7 @@ impl Serialize for Pretty<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
             Value::Number(n) => RawValue::from_string(number(n))
-                .unwrap()
+                .expect("a formatted finite number is valid JSON")
                 .serialize(serializer),
             Value::Array(values) => serializer.collect_seq(values.iter().map(Pretty)),
             Value::Object(map) => {
@@ -59,31 +62,32 @@ fn syntax(data: &str, error: serde_json::Error) -> String {
         .take(line.saturating_sub(1))
         .map(str::len)
         .sum();
-    let offset = if error.is_eof() {
+    let target = if error.is_eof() {
         data.len()
     } else {
-        let target = (line_start + error.column().saturating_sub(1)).min(data.len());
-        (line_start..=target)
-            .rev()
-            .find(|&i| data.is_char_boundary(i))
-            .unwrap_or(line_start)
+        (line_start + error.column().saturating_sub(1)).min(data.len())
     };
-    let position = data[..offset].encode_utf16().count();
-    let column = data[line_start..offset].encode_utf16().count() + 1;
+    let (before, after) = (0..=target)
+        .rev()
+        .find_map(|offset| data.split_at_checked(offset))
+        .expect("offset 0 is a character boundary");
+    let line_prefix = before.rsplit_once('\n').map_or(before, |(_, line)| line);
+    let position = before.encode_utf16().count();
+    let column = line_prefix.encode_utf16().count() + 1;
     let location = format!("at position {position} (line {line} column {column})");
     let message = error.to_string();
-    let after_comma = data[..offset].trim_end().ends_with(',');
+    let after_comma = before.trim_end().ends_with(',');
     if message.starts_with("EOF while parsing a string") {
         return format!("Unterminated string in JSON {location}");
     }
     if message.starts_with("key must be a string")
         || message.starts_with("EOF while parsing an object")
-        || message.starts_with("trailing comma") && data[offset..].starts_with('}')
+        || message.starts_with("trailing comma") && after.starts_with('}')
     {
         if after_comma {
             return format!("Expected double-quoted property name in JSON {location}");
         }
-        if data[..offset].trim_end().ends_with('{') {
+        if before.trim_end().ends_with('{') {
             return format!("Expected property name or '}}' in JSON {location}");
         }
         return format!("Expected ',' or '}}' after property value in JSON {location}");
@@ -92,7 +96,7 @@ fn syntax(data: &str, error: serde_json::Error) -> String {
         return format!("Unexpected non-whitespace character after JSON {location}");
     }
     if message.starts_with("EOF while parsing a list")
-        && !data[..offset].trim_end().ends_with('[')
+        && !before.trim_end().ends_with('[')
         && !after_comma
     {
         return format!("Expected ',' or ']' after array element in JSON {location}");
@@ -107,7 +111,7 @@ fn syntax(data: &str, error: serde_json::Error) -> String {
         if matches!(data, "undefined" | "NaN" | "Infinity" | "[object Object]") {
             return format!("\"{data}\" is not valid JSON");
         }
-        let Some(token) = data[offset..].chars().next() else {
+        let Some(token) = after.chars().next() else {
             return "Unexpected end of JSON input".into();
         };
         let chars: Vec<_> = data.encode_utf16().collect();
@@ -120,7 +124,11 @@ fn syntax(data: &str, error: serde_json::Error) -> String {
             let right = if end == chars.len() { "" } else { "..." };
             format!(
                 "{left}\"{}\"{right}",
-                String::from_utf16_lossy(&chars[begin..end])
+                String::from_utf16_lossy(
+                    chars
+                        .get(begin..end)
+                        .expect("the excerpt window lies within the input")
+                )
             )
         };
         return format!("Unexpected token '{token}', {excerpt} is not valid JSON");
@@ -166,8 +174,8 @@ mod syntax_tests {
             "Expected property name or '}' in JSON at position 1 (line 1 column 2)"
         );
         assert_eq!(
-            parse(r#"{"x":1,}"#).unwrap_err(),
-            "Expected double-quoted property name in JSON at position 7 (line 1 column 8)"
+            parse("{\n\"é\":1,}").unwrap_err(),
+            "Expected double-quoted property name in JSON at position 8 (line 2 column 7)"
         );
         assert_eq!(
             parse("[1").unwrap_err(),

@@ -5,12 +5,15 @@ use serde_json::{
     ser::PrettyFormatter,
     value::{RawValue, to_raw_value},
 };
-use std::{env, fs, io, path::PathBuf};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
 use tempfile::NamedTempFile;
 
 const KEY: &str = "perplexityApiKey";
 
-pub fn path() -> Result<PathBuf, String> {
+fn directory() -> Result<PathBuf, String> {
     let root = if cfg!(target_os = "macos") {
         env::home_dir().map(|p| p.join("Library/Preferences"))
     } else {
@@ -19,9 +22,15 @@ pub fn path() -> Result<PathBuf, String> {
             .map(PathBuf::from)
             .or_else(|| env::home_dir().map(|p| p.join(".config")))
     };
-    Ok(root
-        .ok_or("Cannot find home directory")?
-        .join("askpplx/config.json"))
+    Ok(root.ok_or("Cannot find home directory")?.join("askpplx"))
+}
+
+fn file_in(directory: &Path) -> PathBuf {
+    directory.join("config.json")
+}
+
+pub fn path() -> Result<PathBuf, String> {
+    Ok(file_in(&directory()?))
 }
 
 #[derive(Default)]
@@ -104,11 +113,11 @@ pub fn save(key: Option<String>) -> Result<(), String> {
     } else {
         config.shift_remove(KEY);
     }
-    let file = path()?;
-    let parent = file.parent().unwrap();
+    let directory = directory()?;
+    let file = file_in(&directory);
     let failure = |e: io::Error| format!("{}: {e}", file.display());
-    fs::create_dir_all(parent).map_err(failure)?;
-    let mut temp = NamedTempFile::new_in(parent).map_err(failure)?;
+    fs::create_dir_all(&directory).map_err(failure)?;
+    let mut temp = NamedTempFile::new_in(&directory).map_err(failure)?;
     config
         .serialize(&mut Serializer::with_formatter(
             &mut temp,
@@ -121,12 +130,12 @@ pub fn save(key: Option<String>) -> Result<(), String> {
 
 pub fn masked(key: Option<String>) -> Option<String> {
     let chars: Vec<_> = key?.encode_utf16().collect();
-    match chars.len() {
-        0..=16 => Some("****".into()),
-        n => Some(format!(
+    match (chars.first_chunk::<4>(), chars.last_chunk::<4>()) {
+        (Some(head), Some(tail)) if chars.len() > 16 => Some(format!(
             "{}...{}",
-            String::from_utf16_lossy(&chars[..4]),
-            String::from_utf16_lossy(&chars[n - 4..])
+            String::from_utf16_lossy(head),
+            String::from_utf16_lossy(tail)
         )),
+        _ => Some("****".into()),
     }
 }

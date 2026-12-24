@@ -133,9 +133,13 @@ impl Report {
             }}
         });
         if let Some(reason) = &self.incomplete {
-            result["incompleteReason"] = json!(reason);
+            result
+                .as_object_mut()
+                .expect("the report is a JSON object")
+                .insert("incompleteReason".into(), json!(reason));
         }
-        serde_json::to_string_pretty(&crate::js_json::Pretty(&result)).unwrap()
+        serde_json::to_string_pretty(&crate::js_json::Pretty(&result))
+            .expect("a JSON value always serializes")
     }
 }
 

@@ -93,14 +93,14 @@ impl<F: FnMut(&str) -> Result<(), String>> Transcript<F> {
     }
 
     fn resume(&mut self) -> Result<(), String> {
-        while let Some(piece) = self.pending.front() {
+        while let Some(piece) = self.pending.pop_front() {
             // A snapshot can repeat an indexed prefix; a delta can arrive after an id-only completion.
-            if let Piece::Text(key, content, update) = piece
+            if let Piece::Text(key, content, update) = &piece
                 && self.ambiguous(key, content, update)
             {
+                self.pending.push_front(piece);
                 break;
             }
-            let piece = self.pending.pop_front().unwrap();
             self.write(piece)?;
         }
         Ok(())

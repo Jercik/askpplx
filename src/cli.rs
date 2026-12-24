@@ -275,7 +275,7 @@ fn unknown(arg: &str, config: bool) -> String {
         let mut best = 3;
         let mut matches = Vec::new();
         for option in flags {
-            let flag = &option.long[2..];
+            let flag = option.long.trim_start_matches("--");
             if flag.len().abs_diff(word.len()) > 3 {
                 continue;
             }
@@ -458,8 +458,10 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Action, String>
         return Err(unknown(&flag, in_config));
     }
     if in_config {
-        if operands.len() > 1 {
-            return Err(excess(&operands[1..], true));
+        if let Some((_, extra)) = operands.split_first()
+            && !extra.is_empty()
+        {
+            return Err(excess(extra, true));
         }
         return config.action();
     }
