@@ -1,15 +1,8 @@
 # askpplx
 
-Source: https://code.j4k.dev/j4k-oss/askpplx. github.com/Jercik/askpplx is a read-only mirror; open issues and pull requests on the Forge.
+Query Perplexity from the command line and write plain text or JSON to stdout.
 
-`askpplx` is a minimal Unix-style CLI for querying Perplexity.
-
-> **Perplexity AI** is an AI-powered search engine and answer engine that delivers concise, accurate responses to user queries by combining real-time web searches with advanced language models.
-
-- Command name: `askpplx`
-- Output: plain text or JSON to stdout
-- No MCPs, no agents, no plugins, no TUI
-- Just a thin, script-friendly wrapper around the Perplexity API
+Open issues and pull requests on [the Forge](https://code.j4k.dev/j4k-oss/askpplx). The GitHub mirror is read-only.
 
 ## Installation
 
@@ -90,7 +83,11 @@ askpplx config --set-api-key "pplx-..."
 
 `askpplx` uses Perplexity's Agent API. Use `-m, --model` to choose a preset or pass an Agent API model ID such as `perplexity/sonar`. Run `askpplx --help` to see the presets and default for your installed version. Sonar model IDs such as `sonar-reasoning-pro` are no longer accepted.
 
-`--show-thinking` writes the model's reasoning to stdout wrapped in `<think>` and `</think>` before the answer, and includes it in the `--json` `text` field. Without it, reasoning is omitted. Models that return no reasoning print only the answer.
+## Output, retries and exit status
+
+`--show-thinking` writes the model's reasoning to stdout wrapped in `<think>` and `</think>` before the answer, and includes it in the `--json` `text` field. Without it, reasoning is omitted. If the model returns no reasoning, no `<think>` block appears.
+
+Plain output can end with a `Sources:` section even without a thinking block. To extract just the answer, use `--json` without `--show-thinking` and read the `text` field.
 
 When the API reports an incomplete response, `askpplx` still prints what it received, warns on stderr, and adds `incompleteReason` to the `--json` output.
 
@@ -99,6 +96,8 @@ If the connection drops after the API may have received a request, `askpplx` sto
 If the API contradicts text it already sent for the same part of an answer, `askpplx` exits with status 1. Text already streamed to stdout stays there.
 
 If the API reports an error mid-stream, `askpplx` prints `Error: <message>` to stderr and exits with status 1.
+
+If the next command in a pipeline closes its input early, `askpplx` exits with status 0 when it detects the broken pipe on stdout. A successful exit doesn't mean the reader received the whole answer.
 
 ## Examples
 
