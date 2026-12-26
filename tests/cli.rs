@@ -188,6 +188,20 @@ fn system_file_error_names_the_path() {
 }
 
 #[test]
+fn an_unreadable_system_file_reports_the_cause() {
+    check(
+        Home::new()
+            .command(&["--system=.", "question"])
+            .env("PERPLEXITY_API_KEY", "example")
+            .output()
+            .unwrap(),
+        1,
+        "",
+        "Error: Failed to read system prompt file: .: Is a directory (os error 21)\n",
+    );
+}
+
+#[test]
 fn empty_model_is_rejected_before_credentials_are_checked() {
     let home = Home::new();
     let error = "error: option '-m, --model <model>' requires a nonempty preset or model ID\n(add --help for additional information)\n";

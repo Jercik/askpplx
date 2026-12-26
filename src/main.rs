@@ -16,6 +16,10 @@ use std::{
 };
 
 fn diagnose(message: impl std::fmt::Display) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a failed stderr write leaves nowhere to report it, and must not change the exit status of a finished command"
+    )]
     let _ = writeln!(io::stderr().lock(), "{message}");
 }
 
@@ -74,7 +78,7 @@ fn system_prompt(query: &Query) -> Result<String, String> {
         io::ErrorKind::PermissionDenied => {
             format!("Permission denied reading system prompt: {name}")
         }
-        _ => format!("Failed to read system prompt file: {name}"),
+        _ => format!("Failed to read system prompt file: {name}: {e}"),
     })?;
     Ok(String::from_utf8_lossy(&bytes)
         .trim_matches(whitespace)
