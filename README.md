@@ -1,18 +1,23 @@
 # askpplx
 
-Query Perplexity from the command line and write plain text or JSON to stdout.
+Query Perplexity from the command line.
 
-Open issues and pull requests on [the Forge](https://code.j4k.dev/j4k-oss/askpplx). The GitHub mirror is read-only.
+Open issues and pull requests on [the Forge](https://code.j4k.dev/j4k-oss/askpplx). The [GitHub mirror](https://github.com/Jercik/askpplx) is read-only.
 
 ## Installation
 
+The binaries run on Apple Silicon Macs and on Linux with glibc (x86-64 or arm64). They don't need Node.js.
+
 Download the archive for your platform from [Releases](https://code.j4k.dev/j4k-oss/askpplx/releases).
 
-To verify a Linux archive, save it beside the release's `sha256sums.txt`, run `sha256sum --check --ignore-missing sha256sums.txt` there and check that your archive is marked `OK`. For version 3.0.1 or earlier, that command reports `no file was verified`. Compare the hash that `sha256sum <archive>` prints with the one on the archive's line in `sha256sums.txt` instead.
+To verify a Linux archive, save it beside the release's `sha256sums.txt`. In that directory:
 
-Then extract `askpplx` to a directory on your `PATH`. The binaries run on Apple Silicon Macs and on Linux with glibc (x86-64 or arm64). They don't need Node.js.
+- For 3.0.0 and 3.0.1, compare the hash from `sha256sum <archive>` with the hash on the archive's line in `sha256sums.txt`. Ignore the directory in that line. It causes the automatic check to report `no file was verified`.
+- For later releases, run `sha256sum --check --ignore-missing sha256sums.txt` and check that your archive is marked `OK`.
 
-To build from source, install Rust, check out the release you want, and run:
+Extract `askpplx` to a directory on your `PATH`.
+
+To build from source, check out the release you want and install the Rust toolchain named in its `rust-toolchain.toml`. From the repository root, run:
 
 ```sh
 cargo install --locked --path .
@@ -30,58 +35,73 @@ brew trust --formula j4k-oss/tools/askpplx
 brew install j4k-oss/tools/askpplx
 ```
 
-### npm
+### npm and pnpm
 
-[npm-tools](https://code.j4k.dev/j4k-oss/npm-tools) publishes the release binaries separately as `@j4k-oss/askpplx`. Check `askpplx --version` after installing: versions before 3 still need Node.js. The unscoped `askpplx` on npmjs.org is deprecated and gets no updates.
+[npm-tools](https://code.j4k.dev/j4k-oss/npm-tools) publishes the release binaries separately as `@j4k-oss/askpplx`. Versions before 3 still need Node.js. The unscoped `askpplx` on npmjs.org is deprecated and gets no updates.
 
-Without a registry mapping, `npm` looks on npmjs.org, finds nothing, and fails with a 404, so map the scope to `code.j4k.dev`. Do it once in `~/.npmrc`:
+To run once without changing `~/.npmrc` or installing globally:
+
+```bash
+npx -y --@j4k-oss:registry=https://code.j4k.dev/api/packages/j4k-oss/npm/ @j4k-oss/askpplx@latest --help
+```
+
+For a global npm install, add the following line to `~/.npmrc`. Keep it there so `npm update -g` and `npm outdated -g` use the Forge registry instead of looking for the package on npmjs.org:
 
 ```ini
 @j4k-oss:registry=https://code.j4k.dev/api/packages/j4k-oss/npm/
 ```
 
-The inline flag below is enough for a single `npx` run. Keep the `~/.npmrc` line for global installs: `npm update -g` and `npm outdated -g` read the registry from your configuration, and without the line they look the scoped name up on npmjs.org.
-
 If you installed the unscoped `askpplx` globally, run `npm uninstall -g askpplx` first. Both packages provide the `askpplx` command, so `npm install -g` would stop with `EEXIST`.
 
 ```bash
-# global
-npm install -g --@j4k-oss:registry=https://code.j4k.dev/api/packages/j4k-oss/npm/ @j4k-oss/askpplx
-
-# one-off
-npx -y --@j4k-oss:registry=https://code.j4k.dev/api/packages/j4k-oss/npm/ @j4k-oss/askpplx@latest --help
+npm install -g @j4k-oss/askpplx
+askpplx --version
 ```
 
-In a pnpm project, map the scope to its registry and exempt it from `minimumReleaseAge` in `pnpm-workspace.yaml`, then add the package:
+In a pnpm project, map the scope in `pnpm-workspace.yaml`:
 
 ```yaml
 registries:
   "@j4k-oss": https://code.j4k.dev/api/packages/j4k-oss/npm/
-minimumReleaseAgeExclude:
-  - "@j4k-oss/*"
 ```
+
+If the version you want is newer than your project’s [minimum release age](https://pnpm.io/settings/dependency-resolution#minimumreleaseage), wait until it qualifies. To select a specific release, append `@<version>` to the package name in the first command. Check the installed version from the project directory:
 
 ```bash
 pnpm add -D @j4k-oss/askpplx
+pnpm exec askpplx --version
 ```
 
-The examples below run the globally installed `askpplx`.
+The commands below assume `askpplx` is on your `PATH`. For a project install, run them from the project directory and replace `askpplx` with `pnpm exec askpplx`.
 
 ## Setup
 
-Set `PERPLEXITY_API_KEY` or store your key locally. An environment variable overrides the stored key, even when empty. Run `askpplx config --path` to see the file location.
+Choose one method. `PERPLEXITY_API_KEY` overrides the stored key even when the variable is empty. In Bash or zsh, the following commands prompt without echoing the key or putting it in your shell history.
+
+For this shell and its child processes:
 
 ```bash
-# Option 1: Environment variable
-export PERPLEXITY_API_KEY="pplx-..."
+printf 'Perplexity API key: ' >&2 && IFS= read -r -s PERPLEXITY_API_KEY && export PERPLEXITY_API_KEY
+```
 
-# Option 2: Store persistently
-askpplx config --set-api-key "pplx-..."
+For future sessions, `askpplx config --set-api-key` saves the key as plain text in a JSON file. Run `askpplx config --path` to see the location. Unset `PERPLEXITY_API_KEY` to use the stored key.
+
+Anyone who can inspect the command’s arguments while it runs can see the key. If others have that access, use the shell option above instead. The subshell turns off command tracing with `set +x` so the trace won’t record the key.
+
+```bash
+(
+  set +x &&
+    printf 'Perplexity API key: ' >&2 &&
+    IFS= read -r -s key &&
+    askpplx config --set-api-key "$key"
+)
 ```
 
 ## Models
 
-`askpplx` uses Perplexity's Agent API. Use `-m, --model` to choose a preset or pass an Agent API model ID such as `perplexity/sonar`. Run `askpplx --help` to see the presets and default for your installed version. Sonar model IDs such as `sonar-reasoning-pro` are no longer accepted.
+`askpplx` uses Perplexity's Agent API. Use `-m, --model` to choose a preset or pass an Agent API model ID such as `perplexity/sonar`. Run `askpplx --help` to see the presets and default for your installed version.
+
+The Agent API does not accept legacy Sonar API IDs such as `sonar-reasoning-pro`. See [Perplexity's migration guide](https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview) to choose a replacement.
 
 ## Output, retries and exit status
 
@@ -101,22 +121,37 @@ If the next command in a pipeline closes its input early, `askpplx` exits with s
 
 ## Examples
 
-When reading from stdin, `askpplx` limits the prompt to 10 MiB after decoding it as UTF-8. Each replacement character for invalid input counts as three bytes.
+Perplexity receives your prompt. Include only questions and file contents you can share with Perplexity.
+
+Ask a question:
 
 ```bash
-# simple question
 askpplx "Explain Raft vs Paxos in simple terms"
+```
 
-# web-enabled search with local context
-askpplx "What are breaking changes in React 19 that affect this code? $(cat src/app.tsx)"
+When reading from stdin, `askpplx` limits the prompt to 10 MiB after decoding it as UTF-8. Each replacement character for invalid input counts as three bytes.
 
-# read prompt from stdin (filter style)
+Send a source file for a compatibility check:
+
+```bash
+askpplx -S "Which React 19 breaking changes affect this code?" < src/app.tsx
+```
+
+Send an article through a pipe for a summary:
+
+```bash
 cat article.txt | askpplx -S "Summarize this article"
+```
 
-# extract plain text from JSON response
+Extract the answer text from a JSON response:
+
+```bash
 askpplx "Node.js LTS version" --json | jq -r '.text'
+```
 
-# list unique source URLs, including uncited search results
+List unique source URLs, including uncited search results:
+
+```bash
 askpplx "Latest TypeScript release notes" --json | jq -r '.sources[].url' | sort -u
 ```
 
@@ -125,8 +160,9 @@ askpplx "Latest TypeScript release notes" --json | jq -r '.sources[].url' | sort
 With `askpplx` installed globally, add this rule to your `CLAUDE.md` or `AGENTS.md`:
 
 ```markdown
-# Rule: Use `askpplx` for Current Facts
+# Rule: Use `askpplx` for Current or Uncertain External Facts
 
-At the start of each session, run `askpplx --help` to check CLI availability, available options, and whether an API key is present.
 When a task depends on current or uncertain external information, query `askpplx` instead of relying on memory.
+Before the first lookup in a session, run `askpplx --help` to check the available options and whether an API key is configured.
+Send only information you can share with Perplexity. If the task involves private code, ask about the underlying behavior without including that code.
 ```
