@@ -1,3 +1,4 @@
+use crate::model::Model;
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -8,8 +9,6 @@ use terminal_size::terminal_size_of;
 
 const CONTEXT_SIZES: [&str; 3] = ["low", "medium", "high"];
 const DEFAULT_CONTEXT: &str = "high";
-
-pub const PRESETS: [&str; 5] = ["fast", "low", "medium", "high", "xhigh"];
 
 pub enum Action {
     Version,
@@ -31,7 +30,7 @@ pub enum Format {
 
 pub struct Query {
     pub prompt: Option<String>,
-    pub model: String,
+    pub model: Model,
     pub context: String,
     pub system: Option<PathBuf>,
     pub system_text: Option<String>,
@@ -75,14 +74,22 @@ impl Flag {
         match self.description {
             Description::Text(text) => text.into(),
             Description::Model => format!(
-                "Perplexity Agent API preset ({}) or model ID (default: \"medium\")",
-                PRESETS.join(", ")
+                "Perplexity Agent API preset ({}) or model ID (default: \"{}\")",
+                Model::PRESETS.join(", "),
+                Model::DEFAULT
             ),
             Description::Context => format!(
                 "Search context size (choices: {}, default: {DEFAULT_CONTEXT})",
                 CONTEXT_SIZES.join(", ")
             ),
         }
+    }
+
+    fn error(self, reason: &str) -> String {
+        usage(
+            &format!("error: option '{}' {reason}", self.label()),
+            CONFIG.contains(&self),
+        )
     }
 
     fn label(self) -> String {
@@ -141,7 +148,7 @@ const THINKING: Flag = Flag::new(
     None,
     "--show-thinking",
     None,
-    Description::Text("Show model thinking/reasoning blocks"),
+    Description::Text("Include <think> blocks in the answer, including the JSON text field"),
 );
 const NO_STREAM: Flag = Flag {
     short: None,
@@ -191,11 +198,11 @@ const OPTIONS: &[Flag] = &[
     NO_STREAM,
     HELP,
 ];
-const CONFIG: &[Flag] = &[SET, SHOW, CLEAR, PATH, HELP];
+const CONFIG: &[Flag] = &[SET, SHOW, CLEAR, PATH, VERSION, HELP];
 
 pub fn config_help() -> String {
     let mut output =
-        "Usage: askpplx config [options]\n\nManage stored configuration\n\nOptions:".to_owned();
+        "Usage: askpplx config [options]\n\nRun askpplx config --help on its own for help.\nWith --set-api-key KEY, the next argument is the key even if it is --help or --version.\nWith --set-api-key=KEY, those flags remain options.\n\nWhen used as options, --help and --version skip configuration actions.\nOtherwise, only one action runs, in this order of priority:\n  --set-api-key, --show-api-key, --clear-api-key, --path.\nEach --set-api-key value must contain a non-whitespace character.\nIf you repeat --set-api-key, the last key wins.\n\nOptions:".to_owned();
     for &flag in CONFIG {
         output.push_str(&format!("\n  {:<21}{}", flag.label(), flag.description()));
     }
@@ -204,13 +211,13 @@ pub fn config_help() -> String {
 
 pub fn help(masked: Result<Option<String>, ()>) -> String {
     let requires = match masked {
-        Err(()) => "Requires: PERPLEXITY_API_KEY (configuration unavailable)".into(),
-        Ok(Some(key)) => format!("Requires: PERPLEXITY_API_KEY (configured: {key})"),
-        Ok(None) => "Requires:\n  - PERPLEXITY_API_KEY - MISSING! Set PERPLEXITY_API_KEY=<key> or run: askpplx config --set-api-key <key>\n    If PERPLEXITY_API_KEY is empty, unset it to use a stored key.".into(),
+        Err(()) => "Perplexity API key (configuration unavailable)".into(),
+        Ok(Some(key)) => format!("Perplexity API key (configured: {key})"),
+        Ok(None) => "Perplexity API key missing.\nIf PERPLEXITY_API_KEY is empty, unset it to use a stored key.\nTo set a new key, run either command:\n  export PERPLEXITY_API_KEY='your-api-key'\n  askpplx config --set-api-key 'your-api-key'".into(),
     };
     let width = terminal_size_of(io::stdout()).map_or(80, |(w, _)| usize::from(w.0));
     let mut output = format!(
-        "{requires}\n\nUsage: askpplx [options] [command] [prompt]\n\n{}\n\nArguments:\n  prompt                    The prompt to send to Perplexity\n\nOptions:\n",
+        "{requires}\n\nUsage: askpplx [options] [prompt]\n       askpplx config [options]\n\n{}\n\nArguments:\n  prompt                    Prompt to send. Omit it when piping or redirecting input.\n\nOptions:\n",
         wrap(env!("CARGO_PKG_DESCRIPTION"), width, 0)
     );
     for &flag in OPTIONS {
@@ -262,16 +269,15 @@ fn wrap(text: &str, width: usize, indent: usize) -> String {
     out
 }
 
-pub fn usage(message: &str) -> String {
-    format!("{message}\n(add --help for additional information)")
+pub fn usage(message: &str, config: bool) -> String {
+    let command = if config { "askpplx config" } else { "askpplx" };
+    format!("{message}\nRun {command} --help for additional information.")
 }
 
 fn unknown(arg: &str, config: bool) -> String {
     let mut message = format!("error: unknown option '{arg}'");
     if let Some(word) = arg.strip_prefix("--") {
-        let flags = OPTIONS
-            .iter()
-            .chain(CONFIG.iter().filter(|&&f| config && f != HELP));
+        let flags = if config { CONFIG } else { OPTIONS };
         let mut best = 3;
         let mut matches = Vec::new();
         for option in flags {
@@ -287,29 +293,37 @@ fn unknown(arg: &str, config: bool) -> String {
                 matches.clear();
                 best = distance;
             }
-            matches.push(format!("--{flag}"));
+            matches.push(option);
         }
-        matches.sort();
+        matches.sort_by_key(|flag| flag.long);
         match matches.as_slice() {
-            [] => {}
-            [flag] => message.push_str(&format!("\n(Did you mean {flag}?)")),
-            _ => message.push_str(&format!("\n(Did you mean one of {}?)", matches.join(", "))),
+            [] => return usage(&message, config),
+            [flag] => {
+                message.push_str(&format!("\n(Did you mean {}?)", flag.long));
+            }
+            _ => {
+                let names = matches.iter().map(|flag| flag.long).collect::<Vec<_>>();
+                message.push_str(&format!("\n(Did you mean one of {}?)", names.join(", ")));
+            }
         }
     }
-    usage(&message)
+    usage(&message, config)
 }
 
 fn excess(args: &[String], config: bool) -> String {
     let what = if config {
         " for 'config'. Expected 0 arguments"
     } else {
-        ". Expected 1 argument"
+        ". Expected at most 1 prompt argument"
     };
-    usage(&format!(
-        "error: too many arguments{what} but got {}: {}.",
-        args.len(),
-        args.join(", ")
-    ))
+    usage(
+        &format!(
+            "error: too many arguments{what} but got {}: {}.",
+            args.len(),
+            args.join(", ")
+        ),
+        config,
+    )
 }
 
 fn split_flag<'a>(arg: &'a OsStr, options: &[Flag]) -> Option<(Flag, Option<&'a OsStr>)> {
@@ -344,12 +358,7 @@ fn option_value(
     inline
         .map(OsStr::to_owned)
         .or_else(|| args.next())
-        .ok_or_else(|| {
-            usage(&format!(
-                "error: option '{}' argument missing",
-                flag.label()
-            ))
-        })
+        .ok_or_else(|| flag.error("argument missing"))
 }
 
 fn text_value(
@@ -365,7 +374,7 @@ fn text_value(
 pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Action, String> {
     let mut query = Query {
         prompt: None,
-        model: "medium".into(),
+        model: Model::default(),
         context: DEFAULT_CONTEXT.into(),
         system: None,
         system_text: None,
@@ -390,10 +399,9 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Action, String>
             Some((SET, inline)) => {
                 let key = text_value(SET, inline, &mut args)?;
                 if key.trim().is_empty() {
-                    return Err(usage(&format!(
-                        "error: option '{}' requires a nonempty API key",
-                        SET.label()
-                    )));
+                    return Err(
+                        SET.error("requires an API key containing a non-whitespace character")
+                    );
                 }
                 config.set = Some(key);
             }
@@ -404,13 +412,11 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Action, String>
             Some((VERSION, _)) => return Ok(Action::Version),
             Some((MODEL, v)) => {
                 let model = text_value(MODEL, v, &mut args)?;
-                if model.trim().is_empty() {
-                    return Err(usage(&format!(
-                        "error: option '{}' requires a nonempty preset or model ID",
-                        MODEL.label()
-                    )));
-                }
-                query.model = model;
+                query.model = Model::parse(model).ok_or_else(|| {
+                    MODEL.error(
+                        "requires a preset or model ID containing a non-whitespace character",
+                    )
+                })?;
             }
             Some((SYSTEM, inline)) => {
                 query.system = Some(option_value(SYSTEM, inline, &mut args)?.into())
@@ -421,9 +427,8 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Action, String>
             Some((CONTEXT, v)) => {
                 let size = text_value(CONTEXT, v, &mut args)?;
                 if !CONTEXT_SIZES.contains(&size.as_str()) {
-                    return Err(usage(&format!(
-                        "error: option '{}' argument '{size}' is invalid. Allowed choices are {}.",
-                        CONTEXT.label(),
+                    return Err(CONTEXT.error(&format!(
+                        "argument '{size}' is invalid. Allowed choices are {}.",
                         CONTEXT_SIZES.join(", ")
                     )));
                 }

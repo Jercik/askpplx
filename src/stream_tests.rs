@@ -27,51 +27,76 @@ fn separates_events_across_cr_lf_and_utf8_boundaries() {
     assert_eq!(data, ["first\nsecond", "zaż", "last"]);
 }
 
-fn assert_disconnect(body: &str, before: &str, after: &str) {
-    use std::cell::Cell;
+struct Checkpoint<F>(F);
+impl<F: Fn()> Read for Checkpoint<F> {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        (self.0)();
+        Ok(0)
+    }
+}
 
-    struct Disconnect<'a>(&'a Cell<bool>);
-    impl Read for Disconnect<'_> {
+struct Recording {
+    checkpoints: Vec<String>,
+    output: String,
+    result: Result<Option<String>, String>,
+}
+
+fn render_in_steps(steps: &[&str], tail: impl Read) -> Recording {
+    let output = std::cell::RefCell::new(String::new());
+    let checkpoints = std::cell::RefCell::new(Vec::new());
+    let mut input: Box<dyn Read + '_> = Box::new(tail);
+    for body in steps.iter().rev() {
+        let checkpoint = Checkpoint(|| checkpoints.borrow_mut().push(output.borrow().clone()));
+        input = Box::new(body.as_bytes().chain(checkpoint).chain(input));
+    }
+    let result = render(input, Format::Stream, false, |s| {
+        output.borrow_mut().push_str(s);
+        Ok(())
+    });
+    Recording {
+        checkpoints: checkpoints.into_inner(),
+        output: output.into_inner(),
+        result,
+    }
+}
+
+#[track_caller]
+fn assert_disconnect(steps: &[&str], checkpoints: &[&str], expected: &str) {
+    struct Disconnect;
+    impl Read for Disconnect {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            self.0.set(true);
             Err(io::Error::other("other side closed"))
         }
     }
 
-    let disconnected = Cell::new(false);
-    let input = body.as_bytes().chain(Disconnect(&disconnected));
-    let mut streamed = String::new();
-    let mut drained = String::new();
-    let error = render(input, Format::Stream, false, |chunk| {
-        if disconnected.get() {
-            drained.push_str(chunk);
-        } else {
-            streamed.push_str(chunk);
-        }
-        Ok(())
-    })
-    .unwrap_err();
-    assert_eq!(streamed, before);
-    assert_eq!(drained, after);
+    let Recording {
+        output,
+        result,
+        checkpoints: actual,
+    } = render_in_steps(steps, Disconnect);
+    assert_eq!(actual, checkpoints);
+    assert_eq!(output, expected);
     assert_eq!(
-        error,
+        result.unwrap_err(),
         "The connection to the Perplexity API failed: other side closed"
     );
 }
 
 #[test]
 fn streams_before_the_next_read_and_resumes_when_an_item_supplies_its_index() {
-    let body = concat!(
-        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hel\"}\r\r",
-        "data: {\"type\":\"response.output_text.done\",\"item_id\":\"m\",\"text\":\"Hello\"}\r\r",
-        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"content\":[]}}\r\r"
-    );
-    assert_disconnect(body, "Hello", "");
+    let first =
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hel\"}\r\r";
+    let snapshot =
+        "data: {\"type\":\"response.output_text.done\",\"item_id\":\"m\",\"text\":\"Hello\"}\r\r";
+    let item = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"content\":[]}}\r\r";
+    assert_disconnect(&[first, snapshot, item], &["Hel", "Hel", "Hello"], "Hello");
 }
 
 #[test]
 fn failures_keep_only_already_streamed_text() {
-    let body = r#"data: {"type":"response.output_text.delta","delta":"partial"}
+    let body = r#"data: {"type":"response.output_text.delta","output_index":0,"delta":"partial"}
+
+data: {"type":"response.output_text.done","item_id":"m","text":"partial answer"}
 
 data: {"type":"response.failed","error":{"message":"quota exceeded"}}"#;
     assert_eq!(
@@ -110,8 +135,8 @@ fn malformed_events_name_the_invalid_field() {
 }
 
 #[test]
-fn buffers_only_unresolved_completions_in_arrival_order() {
-    let body = r#"data: {"type":"response.output_text.delta","output_index":0,"delta":"A"}
+fn keeps_later_text_in_arrival_order_behind_unresolved_completions() {
+    let first = r#"data: {"type":"response.output_text.delta","output_index":0,"delta":"A"}
 
 data: {"type":"response.output_text.delta","output_index":1,"delta":"B"}
 
@@ -123,11 +148,12 @@ data: {"type":"response.output_item.done","output_index":0,"item":{"type":"messa
 
 data: {"type":"response.output_text.delta","item_id":"m3","delta":"C"}
 
-data: {"type":"response.completed","response":{"output":[{"type":"message","id":"m1"},{"type":"message","id":"m2"}]}}"#;
-    assert_eq!(
-        capture(body, Format::Stream, false),
-        ("ABabC\n".into(), Ok(None))
-    );
+"#;
+    let rest = r#"data: {"type":"response.completed","response":{"output":[{"type":"message","id":"m1"},{"type":"message","id":"m2"}]}}"#;
+    let recording = render_in_steps(&[first], rest.as_bytes());
+    assert_eq!(recording.checkpoints, ["ABa"]);
+    assert_eq!(recording.output, "ABabC\n");
+    assert_eq!(recording.result, Ok(None));
 }
 
 #[test]
@@ -295,7 +321,7 @@ data: {"type":"response.output_text.done","item_id":"m","text":"Hello"}
 data: {"type":"response.output_text.delta","item_id":"n","delta":"!"}
 
 "#;
-    assert_disconnect(body, "Hello!", "");
+    assert_disconnect(&[body], &["Hello!"], "Hello!");
 }
 
 #[test]
@@ -307,7 +333,7 @@ data: {"type":"response.output_text.done","item_id":"m","text":"B"}
 data: {"type":"response.output_text.delta","item_id":"n","delta":"C"}
 
 "#;
-    assert_disconnect(body, "A", "BC");
+    assert_disconnect(&[body], &["A"], "ABC");
 }
 
 #[test]
@@ -316,10 +342,11 @@ fn an_empty_delta_can_still_identify_a_deferred_completion() {
 
 data: {"type":"response.output_text.done","item_id":"m","text":"Hello"}
 
-data: {"type":"response.output_text.delta","item_id":"m","output_index":0,"delta":""}
+"#;
+    let link = r#"data: {"type":"response.output_text.delta","item_id":"m","output_index":0,"delta":""}
 
 "#;
-    assert_disconnect(body, "Hello", "");
+    assert_disconnect(&[body, link], &["Hel", "Hello"], "Hello");
 }
 
 #[test]

@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod event;
 mod js_json;
+mod model;
 mod report;
 mod sse;
 mod text;
@@ -126,7 +127,8 @@ fn run(action: Action) -> Result<ExitCode, String> {
             let prompt = prompt(&raw);
             if prompt.is_empty() {
                 diagnose(cli::usage(
-                    "Missing prompt.\nUsage: askpplx <prompt> OR cat <file> | askpplx -S \"Summarize this article\"\n(Note: use -S to provide an instruction with stdin input)",
+                    "Missing prompt. Try either command:\n  askpplx \"What is new?\"\n  cat article.txt | askpplx -S \"Summarize this article\"\nUse -S to give an instruction when reading from stdin.",
+                    false,
                 ));
                 return Ok(ExitCode::FAILURE);
             }

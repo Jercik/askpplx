@@ -1,4 +1,8 @@
-use crate::{answer::Answer, cli::Format, event::decode};
+use crate::{
+    answer::{Answer, StreamEnd},
+    cli::Format,
+    event::decode,
+};
 use std::io::{BufReader, Read};
 
 #[derive(Default)]
@@ -54,10 +58,17 @@ impl Decoder {
 fn events(
     body: impl Read,
     mut accept: impl FnMut(String) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<StreamEnd, String> {
     let mut decoder = Decoder::default();
     for byte in BufReader::new(body).bytes() {
-        let byte = byte.map_err(|e| format!("The connection to the Perplexity API failed: {e}"))?;
+        let byte = match byte {
+            Ok(byte) => byte,
+            Err(error) => {
+                return Ok(StreamEnd::Disconnected(format!(
+                    "The connection to the Perplexity API failed: {error}"
+                )));
+            }
+        };
         if let Some(data) = decoder.push(byte) {
             accept(data)?;
         }
@@ -65,7 +76,7 @@ fn events(
     if let Some(data) = decoder.finish() {
         accept(data)?;
     }
-    Ok(())
+    Ok(StreamEnd::Eof)
 }
 
 pub fn render(
@@ -89,7 +100,7 @@ pub fn render(
             answer.accept(decode(value)?)?;
         }
         Ok(())
-    });
+    })?;
     let report = answer.finish(input)?;
     if format == Format::Json {
         text = report.json(&text);

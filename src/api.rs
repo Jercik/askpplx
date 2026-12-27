@@ -1,4 +1,4 @@
-use crate::cli::PRESETS;
+use crate::model::Model;
 use serde_json::{Value, json};
 use std::{
     io::Read,
@@ -13,12 +13,8 @@ use url::Url;
 
 pub const ENDPOINT: &str = "https://api.perplexity.ai/v1/agent";
 
-pub fn request(model: &str, context: &str, prompt: &str, system: &str) -> String {
-    let choice = if PRESETS.contains(&model) {
-        "preset"
-    } else {
-        "model"
-    };
+pub fn request(model: &Model, context: &str, prompt: &str, system: &str) -> String {
+    let (choice, model) = model.field();
     json!({
         (choice):model,
         "input":[{"type":"message","role":"system","content":system},{"type":"message","role":"user","content":prompt}],
@@ -307,18 +303,23 @@ mod tests {
 
     #[test]
     fn retries_then_streams_the_answer_from_the_agent_endpoint() {
+        use std::{io::Write, sync::mpsc};
+        let (send, received) = mpsc::channel();
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/agent", server.server_addr());
         let client = thread::spawn(move || {
-            let payload = request("medium", "low", "What is new?", "Be brief.");
+            let payload = request(&query(&[]).model, "low", "What is new?", "Be brief.");
             let response = post(&url, "example", &payload).unwrap();
-            let mut chunks = Vec::new();
+            let mut answer = String::new();
             sse::render(response.into_reader(), Format::Stream, false, |s| {
-                chunks.push(s.to_string());
+                answer.push_str(s);
+                if answer == "Hi" {
+                    send.send(()).unwrap();
+                }
                 Ok(())
             })
             .unwrap();
-            chunks
+            answer
         });
         retry_response(&server, 429, "Slow down");
         let mut req = receive(&server);
@@ -345,8 +346,23 @@ mod tests {
                 "stream":true
             })
         );
-        req.respond(Response::from_string("data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\ndata: {\"type\":\"response.completed\"}\n\n")).unwrap();
-        assert_eq!(client.join().unwrap(), ["Hi", "\n"]);
+        let delta = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n";
+        let done = b"data: {\"type\":\"response.completed\"}\n\n";
+        let mut writer = req.into_writer();
+        write!(
+            writer,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+            delta.len() + done.len()
+        )
+        .unwrap();
+        writer.write_all(delta).unwrap();
+        writer.flush().unwrap();
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the answer should arrive before completion");
+        writer.write_all(done).unwrap();
+        writer.flush().unwrap();
+        assert_eq!(client.join().unwrap(), "Hi\n");
     }
 
     fn redirect(req: tiny_http::Request, status: u16, location: &str) {

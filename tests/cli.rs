@@ -64,8 +64,9 @@ fn config_preserves_unrelated_fields_and_stays_private() {
         "API key stored successfully.\n",
     );
     assert_eq!(fs::metadata(&path).unwrap().permissions().mode(), 0o100600);
+    let stored = fs::read_to_string(&path).unwrap();
     assert_eq!(
-        fs::read_to_string(&path).unwrap(),
+        stored,
         "{\n\t\"other\": 1,\n\t\"perplexityApiKey\": \"test-example-1234\"\n}"
     );
     check(
@@ -77,6 +78,7 @@ fn config_preserves_unrelated_fields_and_stays_private() {
         "API key: test...1234\n",
         "",
     );
+    assert_eq!(fs::read_to_string(&path).unwrap(), stored);
     check(
         home.run(&["config", "--set-api-key", "second"]),
         0,
@@ -96,6 +98,17 @@ fn config_preserves_unrelated_fields_and_stays_private() {
     assert_eq!(fs::read_to_string(path).unwrap(), "{\n\t\"other\": 1\n}");
 }
 
+#[track_caller]
+fn assert_masked(output: &std::process::Output) {
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("stored-value-1234"));
+    assert!(!stdout.contains("short"));
+    assert!(!stderr.contains("stored-value-1234"));
+    assert!(!stderr.contains("short"));
+}
+
 #[test]
 fn help_masks_the_effective_key_including_an_explicitly_empty_override() {
     let home = Home::new();
@@ -103,21 +116,22 @@ fn help_masks_the_effective_key_including_an_explicitly_empty_override() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, r#"{"perplexityApiKey":"stored-value-1234"}"#).unwrap();
     let stored = home.run(&["-h"]);
-    assert!(stored.status.success());
+    assert_masked(&stored);
     assert!(
-        stored.stdout.starts_with(
-            b"Requires: PERPLEXITY_API_KEY (configured: stor...1234)\n\nUsage: askpplx "
-        )
+        stored
+            .stdout
+            .starts_with(b"Perplexity API key (configured: stor...1234)\n\nUsage: askpplx ")
     );
     let short = home
         .command(&["--help"])
         .env("PERPLEXITY_API_KEY", "short")
         .output()
         .unwrap();
+    assert_masked(&short);
     assert!(
         short
             .stdout
-            .starts_with(b"Requires: PERPLEXITY_API_KEY (configured: ****)\n")
+            .starts_with(b"Perplexity API key (configured: ****)\n")
     );
     let empty = home
         .command(&["--help"])
@@ -127,8 +141,9 @@ fn help_masks_the_effective_key_including_an_explicitly_empty_override() {
     assert!(
         empty
             .stdout
-            .starts_with(b"Requires:\n  - PERPLEXITY_API_KEY - MISSING!")
+            .starts_with(b"Perplexity API key missing.\nIf PERPLEXITY_API_KEY is empty, unset it to use a stored key.\nTo set a new key, run either command:\n  export PERPLEXITY_API_KEY='your-api-key'\n  askpplx config --set-api-key 'your-api-key'\n")
     );
+    assert_masked(&empty);
 }
 
 #[test]
@@ -159,7 +174,7 @@ fn empty_argument_does_not_fall_back_to_stdin() {
             .unwrap(),
         1,
         "",
-        "Missing prompt.\nUsage: askpplx <prompt> OR cat <file> | askpplx -S \"Summarize this article\"\n(Note: use -S to provide an instruction with stdin input)\n(add --help for additional information)\n",
+        "Missing prompt. Try either command:\n  askpplx \"What is new?\"\n  cat article.txt | askpplx -S \"Summarize this article\"\nUse -S to give an instruction when reading from stdin.\nRun askpplx --help for additional information.\n",
     );
 }
 
@@ -204,7 +219,7 @@ fn an_unreadable_system_file_reports_the_cause() {
 #[test]
 fn empty_model_is_rejected_before_credentials_are_checked() {
     let home = Home::new();
-    let error = "error: option '-m, --model <model>' requires a nonempty preset or model ID\n(add --help for additional information)\n";
+    let error = "error: option '-m, --model <model>' requires a preset or model ID containing a non-whitespace character\nRun askpplx --help for additional information.\n";
     check(home.run(&["--model=", "question"]), 1, "", error);
     check(home.run(&["-m", "", "question"]), 1, "", error);
     check(home.run(&["--model", "  ", "question"]), 1, "", error);
@@ -213,27 +228,39 @@ fn empty_model_is_rejected_before_credentials_are_checked() {
 #[test]
 fn commander_diagnostics() {
     let home = Home::new();
-    let typo = "error: unknown option '--jsno'\n(Did you mean --json?)\n(add --help for additional information)\n";
+    let typo = "error: unknown option '--jsno'\n(Did you mean --json?)\nRun askpplx --help for additional information.\n";
     check(home.run(&["--jsno"]), 1, "", typo);
+    check(
+        home.run(&["config", "--jsno"]),
+        1,
+        "",
+        "error: unknown option '--jsno'\nRun askpplx config --help for additional information.\n",
+    );
+    check(
+        home.run(&["config", "--vsion"]),
+        1,
+        "",
+        "error: unknown option '--vsion'\n(Did you mean --version?)\nRun askpplx config --help for additional information.\n",
+    );
     check(home.run(&["--jsno", "--", "--help"]), 1, "", typo);
     check(home.run(&["--jsno", "--", "-h"]), 1, "", typo);
     check(
         home.run(&["config", "--set-api-key"]),
         1,
         "",
-        "error: option '--set-api-key <key>' argument missing\n(add --help for additional information)\n",
+        "error: option '--set-api-key <key>' argument missing\nRun askpplx config --help for additional information.\n",
     );
     check(
         home.run(&["-cbad"]),
         1,
         "",
-        "error: option '-c, --context <size>' argument 'bad' is invalid. Allowed choices are low, medium, high.\n(add --help for additional information)\n",
+        "error: option '-c, --context <size>' argument 'bad' is invalid. Allowed choices are low, medium, high.\nRun askpplx --help for additional information.\n",
     );
     check(
         home.run(&["--", "a", "--json"]),
         1,
         "",
-        "error: too many arguments. Expected 1 argument but got 2: a, --json.\n(add --help for additional information)\n",
+        "error: too many arguments. Expected at most 1 prompt argument but got 2: a, --json.\nRun askpplx --help for additional information.\n",
     );
 }
 
@@ -336,9 +363,11 @@ fn help_is_available_even_when_config_cannot_be_read() {
     fs::write(&path, b"{\"other\":\"\xff\"}").unwrap();
     let output = home.run(&["--help"]);
     assert_eq!(output.status.code(), Some(0));
-    assert!(output.stdout.starts_with(
-        b"Requires: PERPLEXITY_API_KEY (configuration unavailable)\n\nUsage: askpplx "
-    ));
+    assert!(
+        output
+            .stdout
+            .starts_with(b"Perplexity API key (configuration unavailable)\n\nUsage: askpplx ")
+    );
     assert!(output.stderr.ends_with(b"is not valid JSON.\n"));
 }
 
@@ -374,12 +403,13 @@ fn config_binds_a_key_even_when_it_looks_like_a_model_option() {
     let value: serde_json::Value = serde_json::from_slice(&stored).unwrap();
     assert_eq!(value["perplexityApiKey"], "-mexample");
     check(
-        home.run(&["config", "--set-api-key=-mexample"]),
+        home.run(&["config", "--set-api-key=-mother"]),
         0,
         "",
         "API key stored successfully.\n",
     );
-    assert_eq!(fs::read(home.path()).unwrap(), stored);
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(home.path()).unwrap()).unwrap();
+    assert_eq!(value["perplexityApiKey"], "-mother");
 }
 
 #[test]
@@ -425,7 +455,7 @@ fn an_empty_key_cannot_select_another_config_action() {
     let path = home.path();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, r#"{"perplexityApiKey":"original"}"#).unwrap();
-    let error = "error: option '--set-api-key <key>' requires a nonempty API key\n(add --help for additional information)\n";
+    let error = "error: option '--set-api-key <key>' requires an API key containing a non-whitespace character\nRun askpplx config --help for additional information.\n";
     check(home.run(&["config", "--set-api-key="]), 1, "", error);
     check(
         home.run(&["config", "--set-api-key", "", "--path"]),

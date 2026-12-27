@@ -11,6 +11,11 @@ enum Reasoning {
     Open,
 }
 
+pub enum StreamEnd {
+    Eof,
+    Disconnected(String),
+}
+
 pub struct Answer<F> {
     transcript: Transcript<F>,
     report: Report,
@@ -160,9 +165,11 @@ impl<F: FnMut(&str) -> Result<(), String>> Answer<F> {
         })
     }
 
-    pub fn finish(mut self, input: Result<(), String>) -> Result<Report, String> {
+    pub fn finish(mut self, end: StreamEnd) -> Result<Report, String> {
         self.transcript.complete([])?;
-        input?;
+        if let StreamEnd::Disconnected(error) = end {
+            return Err(error);
+        }
         if !self.completed {
             return Err("The Perplexity API ended the response before it completed".into());
         }
