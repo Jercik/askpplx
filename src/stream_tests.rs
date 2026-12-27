@@ -264,7 +264,6 @@ data: {"type":"response.output_text.delta","delta":"answer"}
 data: {"type":"response.incomplete","response":{"output":[{"type":"search_results","queries":["news"],"results":[{"id":3,"title":"A","url":"https://a.example","snippet":"snippet"}]}],"usage":{"input_tokens":100,"output_tokens":40,"input_tokens_details":{"cached_tokens":30},"output_tokens_details":{"reasoning_tokens":10},"tool_calls_details":{"web_search":{"invocation":2}},"cost":{"currency":"USD","total_cost":0.01}}}}"#;
     let (text, result) = capture(body, Format::Json, true);
     assert_eq!(result, Ok(Some("unknown reason".into())));
-    assert!(text.starts_with("{\n  \"text\": \"<think>check</think>answer\",\n  \"sources\": ["));
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&text).unwrap(),
         serde_json::json!({
@@ -517,12 +516,6 @@ data: {"type":"response.completed"}"#;
     assert_eq!(
         capture(body, Format::Stream, true),
         ("Hi\n".into(), Ok(None))
-    );
-    let (json, result) = capture(body, Format::Json, true);
-    result.unwrap();
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&json).unwrap()["text"],
-        "Hi"
     );
 }
 

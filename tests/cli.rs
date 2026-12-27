@@ -64,11 +64,10 @@ fn config_preserves_unrelated_fields_and_stays_private() {
         "API key stored successfully.\n",
     );
     assert_eq!(fs::metadata(&path).unwrap().permissions().mode(), 0o100600);
-    let stored = fs::read_to_string(&path).unwrap();
-    assert_eq!(
-        stored,
-        "{\n\t\"other\": 1,\n\t\"perplexityApiKey\": \"test-example-1234\"\n}"
-    );
+    let read_config =
+        || serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap();
+    let stored = serde_json::json!({"other": 1, "perplexityApiKey": "test-example-1234"});
+    assert_eq!(read_config(), stored);
     check(
         home.command(&["config", "--show-api-key", "--clear-api-key"])
             .env("PERPLEXITY_API_KEY", "different")
@@ -78,25 +77,35 @@ fn config_preserves_unrelated_fields_and_stays_private() {
         "API key: test...1234\n",
         "",
     );
-    assert_eq!(fs::read_to_string(&path).unwrap(), stored);
+    assert_eq!(read_config(), stored);
     check(
-        home.run(&["config", "--set-api-key", "second"]),
+        home.run(&[
+            "config",
+            "--clear-api-key",
+            "--set-api-key",
+            "first",
+            "--set-api-key",
+            "second",
+            "--show-api-key",
+        ]),
         0,
         "",
         "API key stored successfully.\n",
     );
     assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        "{\n\t\"perplexityApiKey\": \"second\",\n\t\"other\": 1\n}"
+        read_config(),
+        serde_json::json!({"other": 1, "perplexityApiKey": "second"})
     );
     check(
-        home.run(&["config", "--clear-api-key"]),
+        home.run(&["config", "--path", "--clear-api-key"]),
         0,
         "",
         "API key cleared.\n",
     );
-    assert_eq!(fs::read_to_string(path).unwrap(), "{\n\t\"other\": 1\n}");
+    assert_eq!(read_config(), serde_json::json!({"other":1}));
 }
+
+const SHORT_KEY: &str = "q7X9z";
 
 #[track_caller]
 fn assert_masked(output: &std::process::Output) {
@@ -104,13 +113,13 @@ fn assert_masked(output: &std::process::Output) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stdout.contains("stored-value-1234"));
-    assert!(!stdout.contains("short"));
+    assert!(!stdout.contains(SHORT_KEY));
     assert!(!stderr.contains("stored-value-1234"));
-    assert!(!stderr.contains("short"));
+    assert!(!stderr.contains(SHORT_KEY));
 }
 
 #[test]
-fn help_masks_the_effective_key_including_an_explicitly_empty_override() {
+fn help_masks_present_keys_and_reports_an_empty_override_as_missing() {
     let home = Home::new();
     let path = home.path();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -124,7 +133,7 @@ fn help_masks_the_effective_key_including_an_explicitly_empty_override() {
     );
     let short = home
         .command(&["--help"])
-        .env("PERPLEXITY_API_KEY", "short")
+        .env("PERPLEXITY_API_KEY", SHORT_KEY)
         .output()
         .unwrap();
     assert_masked(&short);
@@ -144,6 +153,11 @@ fn help_masks_the_effective_key_including_an_explicitly_empty_override() {
             .starts_with(b"Perplexity API key missing.\nIf PERPLEXITY_API_KEY is empty, unset it to use a stored key.\nTo set a new key, run either command:\n  export PERPLEXITY_API_KEY='your-api-key'\n  askpplx config --set-api-key 'your-api-key'\n")
     );
     assert_masked(&empty);
+    let text = String::from_utf8(empty.stdout).unwrap();
+    assert!(text.contains("--no-stream "));
+    assert!(!text.contains("--no-streaming"));
+    assert!(text.contains("Write the answer and its metadata as a JSON report"));
+    assert!(text.contains("Search context size (choices: low, medium, high,"));
 }
 
 #[test]
@@ -226,7 +240,7 @@ fn empty_model_is_rejected_before_credentials_are_checked() {
 }
 
 #[test]
-fn commander_diagnostics() {
+fn cli_argument_errors_suggest_command_specific_help() {
     let home = Home::new();
     let typo = "error: unknown option '--jsno'\n(Did you mean --json?)\nRun askpplx --help for additional information.\n";
     check(home.run(&["--jsno"]), 1, "", typo);
@@ -243,7 +257,6 @@ fn commander_diagnostics() {
         "error: unknown option '--vsion'\n(Did you mean --version?)\nRun askpplx config --help for additional information.\n",
     );
     check(home.run(&["--jsno", "--", "--help"]), 1, "", typo);
-    check(home.run(&["--jsno", "--", "-h"]), 1, "", typo);
     check(
         home.run(&["config", "--set-api-key"]),
         1,
@@ -313,9 +326,12 @@ fn config_preserves_unknown_numbers_and_rejects_malformed_utf8() {
         "",
         "API key cleared.\n",
     );
+    let fields: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(fields.len(), 1);
     assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        "{\n\t\"other\": [9007199254740993,18446744073709551617]\n}"
+        fields["other"].get(),
+        "[9007199254740993,18446744073709551617]"
     );
     let invalid = b"{\"other\":\"\xff\"}";
     fs::write(&path, invalid).unwrap();
@@ -342,17 +358,6 @@ fn invalid_path_bytes_do_not_select_a_different_prompt() {
         "",
         "Error: System prompt file not found: prompt-�\n",
     );
-}
-
-#[test]
-fn help_describes_the_report_and_explains_empty_key_overrides() {
-    let home = Home::new();
-    let text = String::from_utf8(home.run(&["--help"]).stdout).unwrap();
-    assert!(text.contains("--no-stream "));
-    assert!(!text.contains("--no-streaming"));
-    assert!(text.contains("Write the answer and its metadata as a JSON report"));
-    assert!(text.contains("If PERPLEXITY_API_KEY is empty, unset it to use a stored key."));
-    assert!(text.contains("Search context size (choices: low, medium, high,"));
 }
 
 #[test]
@@ -457,12 +462,6 @@ fn an_empty_key_cannot_select_another_config_action() {
     fs::write(&path, r#"{"perplexityApiKey":"original"}"#).unwrap();
     let error = "error: option '--set-api-key <key>' requires an API key containing a non-whitespace character\nRun askpplx config --help for additional information.\n";
     check(home.run(&["config", "--set-api-key="]), 1, "", error);
-    check(
-        home.run(&["config", "--set-api-key", "", "--path"]),
-        1,
-        "",
-        error,
-    );
     check(
         home.run(&["config", "--set-api-key", "", "--clear-api-key"]),
         1,

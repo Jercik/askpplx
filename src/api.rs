@@ -380,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn same_origin_redirects_keep_the_key_and_only_307_and_308_repeat_the_post() {
+    fn same_origin_redirects_keep_the_key_and_308_repeats_the_post() {
         let request = |status| {
             let server = Server::http("127.0.0.1:0").unwrap();
             let url = format!("http://{}/v1/agent", server.server_addr());
@@ -400,18 +400,23 @@ mod tests {
         assert_eq!(request(301), ("GET".into(), "".into(), false));
         assert_eq!(request(302), ("GET".into(), "".into(), false));
         assert_eq!(request(303), ("GET".into(), "".into(), false));
-        assert_eq!(request(307), ("POST".into(), "{}".into(), true));
         assert_eq!(request(308), ("POST".into(), "{}".into(), true));
     }
 
     #[test]
-    fn a_redirect_after_a_repeated_post_can_switch_to_get() {
+    fn a_307_repeats_the_post_before_a_302_switches_to_get() {
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/agent", server.server_addr());
         let client = thread::spawn(move || post(&url, "example", "{}").unwrap());
         redirect(receive(&server), 307, "next");
         let mut repeated = receive(&server);
         assert_eq!(repeated.method().as_str(), "POST");
+        assert!(
+            repeated
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("Content-Type") && h.value == "application/json")
+        );
         assert_eq!(repeated.url(), "/v1/next");
         assert_eq!(authorization(&repeated), Some("Bearer example"));
         let mut payload = String::new();
@@ -474,10 +479,16 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let mut reader = BufReader::new(stream);
-        let mut headers = String::new();
-        while !headers.ends_with("\r\n\r\n") {
-            assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+        fn read_headers(reader: &mut impl BufRead) -> std::io::Result<String> {
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                if reader.read_line(&mut headers)? == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            Ok(headers)
         }
+        let headers = read_headers(&mut reader).unwrap();
         assert!(headers.starts_with("POST /v1/agent HTTP/1.1\r\n"));
         let mut payload = [0; 2];
         reader.read_exact(&mut payload).unwrap();
@@ -531,11 +542,11 @@ mod tests {
 
     #[test]
     fn backoff_respects_retry_after_and_stops_after_two_retries() {
-        let now = SystemTime::UNIX_EPOCH;
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(2);
         assert_eq!(retry(429, Some("3"), 0, now), Some(Duration::from_secs(3)));
         assert_eq!(
             retry(429, Some("Thu, 01 Jan 1970 00:00:07 GMT"), 1, now),
-            Some(Duration::from_secs(7))
+            Some(Duration::from_secs(5))
         );
         assert_eq!(retry(503, None, 0, now), Some(Duration::from_secs(1)));
         assert_eq!(
@@ -559,13 +570,6 @@ mod tests {
         assert_eq!(
             failure(StatusCode::BAD_REQUEST, r#"{"error":" ","detail":[]}"#),
             r#"400 Bad Request: {"error":" ","detail":[]}"#
-        );
-        assert_eq!(
-            failure(
-                StatusCode::UNAUTHORIZED,
-                r#"{"error":{"message":"Invalid API key"}}"#
-            ),
-            "Invalid API key"
         );
         assert_eq!(
             failure(

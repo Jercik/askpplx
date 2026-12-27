@@ -1,5 +1,6 @@
 use crate::model::Model;
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     io,
     os::unix::ffi::OsStrExt,
@@ -9,6 +10,9 @@ use terminal_size::terminal_size_of;
 
 const CONTEXT_SIZES: [&str; 3] = ["low", "medium", "high"];
 const DEFAULT_CONTEXT: &str = "high";
+const EXPORT_KEY: &str = "export PERPLEXITY_API_KEY='your-api-key'";
+const STORE_KEY: &str = "askpplx config --set-api-key 'your-api-key'";
+const STDIN_EXAMPLE: &str = r#"cat article.txt | askpplx -S "Summarize this article""#;
 
 pub enum Action {
     Version,
@@ -86,10 +90,12 @@ impl Flag {
     }
 
     fn error(self, reason: &str) -> String {
-        usage(
-            &format!("error: option '{}' {reason}", self.label()),
-            CONFIG.contains(&self),
-        )
+        let command = if CONFIG.contains(&self) {
+            Command::Config
+        } else {
+            Command::Root
+        };
+        command.usage(&format!("error: option '{}' {reason}", self.label()))
     }
 
     fn label(self) -> String {
@@ -148,7 +154,9 @@ const THINKING: Flag = Flag::new(
     None,
     "--show-thinking",
     None,
-    Description::Text("Include <think> blocks in the answer, including the JSON text field"),
+    Description::Text(
+        "Show model reasoning in <think> blocks. With --json, these appear in the text field.",
+    ),
 );
 const NO_STREAM: Flag = Flag {
     short: None,
@@ -200,9 +208,21 @@ const OPTIONS: &[Flag] = &[
 ];
 const CONFIG: &[Flag] = &[SET, SHOW, CLEAR, PATH, VERSION, HELP];
 
+fn config_actions() -> impl Iterator<Item = Flag> {
+    CONFIG
+        .iter()
+        .copied()
+        .filter(|flag| !matches!(*flag, VERSION | HELP))
+}
+
 pub fn config_help() -> String {
-    let mut output =
-        "Usage: askpplx config [options]\n\nRun askpplx config --help on its own for help.\nWith --set-api-key KEY, the next argument is the key even if it is --help or --version.\nWith --set-api-key=KEY, those flags remain options.\n\nWhen used as options, --help and --version skip configuration actions.\nOtherwise, only one action runs, in this order of priority:\n  --set-api-key, --show-api-key, --clear-api-key, --path.\nEach --set-api-key value must contain a non-whitespace character.\nIf you repeat --set-api-key, the last key wins.\n\nOptions:".to_owned();
+    let priority = config_actions()
+        .map(|flag| flag.long)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut output = format!(
+        "Usage: askpplx config [options]\n\nRun askpplx config --help on its own for help.\nWith --set-api-key KEY, the next argument is the key even if it is --help or --version.\nWith --set-api-key=KEY, those flags remain options.\n\nWhen used as options, --help and --version skip configuration actions.\nOtherwise, only one action runs, in this order of priority:\n  {priority}.\nEach --set-api-key value must contain a non-whitespace character.\nIf you repeat --set-api-key, the last key wins.\n\nOptions:"
+    );
     for &flag in CONFIG {
         output.push_str(&format!("\n  {:<21}{}", flag.label(), flag.description()));
     }
@@ -213,7 +233,9 @@ pub fn help(masked: Result<Option<String>, ()>) -> String {
     let requires = match masked {
         Err(()) => "Perplexity API key (configuration unavailable)".into(),
         Ok(Some(key)) => format!("Perplexity API key (configured: {key})"),
-        Ok(None) => "Perplexity API key missing.\nIf PERPLEXITY_API_KEY is empty, unset it to use a stored key.\nTo set a new key, run either command:\n  export PERPLEXITY_API_KEY='your-api-key'\n  askpplx config --set-api-key 'your-api-key'".into(),
+        Ok(None) => format!(
+            "Perplexity API key missing.\nIf PERPLEXITY_API_KEY is empty, unset it to use a stored key.\nTo set a new key, run either command:\n  {EXPORT_KEY}\n  {STORE_KEY}"
+        ),
     };
     let width = terminal_size_of(io::stdout()).map_or(80, |(w, _)| usize::from(w.0));
     let mut output = format!(
@@ -227,7 +249,7 @@ pub fn help(masked: Result<Option<String>, ()>) -> String {
             wrap(&flag.description(), width, 28)
         ));
     }
-    output.push_str(
+    output.push_str(&format!(
         r#"
 Commands:
   config [options]          Manage stored configuration
@@ -237,14 +259,14 @@ Examples:
   askpplx "Node.js LTS version"
 
   # Summarize local text from stdin (filter style)
-  cat article.txt | askpplx -S "Summarize this article"
+  {STDIN_EXAMPLE}
 
   # List source URLs, including uncited search results
   askpplx "Latest TypeScript release notes" --json | jq -r '.sources[].url' | sort -u
 
   # Capture only answer text for scripts
   askpplx "What changed in React 19?" --json | jq -r '.text'"#,
-    );
+    ));
     output
 }
 
@@ -269,61 +291,78 @@ fn wrap(text: &str, width: usize, indent: usize) -> String {
     out
 }
 
-pub fn usage(message: &str, config: bool) -> String {
-    let command = if config { "askpplx config" } else { "askpplx" };
-    format!("{message}\nRun {command} --help for additional information.")
+pub fn missing_prompt() -> String {
+    Command::Root.usage(&format!("Missing prompt. Try either command:\n  askpplx \"What is new?\"\n  {STDIN_EXAMPLE}\nUse -S to give an instruction when reading from stdin."))
 }
 
-fn unknown(arg: &str, config: bool) -> String {
-    let mut message = format!("error: unknown option '{arg}'");
-    if let Some(word) = arg.strip_prefix("--") {
-        let flags = if config { CONFIG } else { OPTIONS };
-        let mut best = 3;
-        let mut matches = Vec::new();
-        for option in flags {
-            let flag = option.long.trim_start_matches("--");
-            if flag.len().abs_diff(word.len()) > 3 {
-                continue;
-            }
-            let distance = strsim::osa_distance(word, flag);
-            if distance > best || distance * 5 >= 3 * word.len().max(flag.len()) {
-                continue;
-            }
-            if distance < best {
-                matches.clear();
-                best = distance;
-            }
-            matches.push(option);
-        }
-        matches.sort_by_key(|flag| flag.long);
-        match matches.as_slice() {
-            [] => return usage(&message, config),
-            [flag] => {
-                message.push_str(&format!("\n(Did you mean {}?)", flag.long));
-            }
-            _ => {
-                let names = matches.iter().map(|flag| flag.long).collect::<Vec<_>>();
-                message.push_str(&format!("\n(Did you mean one of {}?)", names.join(", ")));
-            }
-        }
+pub fn missing_key() -> String {
+    format!("Perplexity API key is required\nSet it with: {EXPORT_KEY}\nOr store it: {STORE_KEY}")
+}
+
+#[derive(Clone, Copy)]
+enum Command {
+    Root,
+    Config,
+}
+
+impl Command {
+    fn usage(self, message: &str) -> String {
+        let command = match self {
+            Self::Root => "askpplx",
+            Self::Config => "askpplx config",
+        };
+        format!("{message}\nRun {command} --help for additional information.")
     }
-    usage(&message, config)
-}
 
-fn excess(args: &[String], config: bool) -> String {
-    let what = if config {
-        " for 'config'. Expected 0 arguments"
-    } else {
-        ". Expected at most 1 prompt argument"
-    };
-    usage(
-        &format!(
+    fn unknown(self, arg: &str) -> String {
+        let mut message = format!("error: unknown option '{arg}'");
+        if let Some(word) = arg.strip_prefix("--") {
+            let flags = match self {
+                Self::Root => OPTIONS,
+                Self::Config => CONFIG,
+            };
+            let mut best = 3;
+            let mut matches = Vec::new();
+            for option in flags {
+                let flag = option.long.trim_start_matches("--");
+                if flag.len().abs_diff(word.len()) > 3 {
+                    continue;
+                }
+                let distance = strsim::osa_distance(word, flag);
+                if distance > best || distance * 5 >= 3 * word.len().max(flag.len()) {
+                    continue;
+                }
+                if distance < best {
+                    matches.clear();
+                    best = distance;
+                }
+                matches.push(option.long);
+            }
+            matches.sort_unstable();
+            match matches.as_slice() {
+                [] => {}
+                [flag] => {
+                    message.push_str(&format!("\n(Did you mean {flag}?)"));
+                }
+                _ => {
+                    message.push_str(&format!("\n(Did you mean one of {}?)", matches.join(", ")));
+                }
+            }
+        }
+        self.usage(&message)
+    }
+
+    fn excess(self, args: &[String]) -> String {
+        let what = match self {
+            Self::Config => " for 'config'. Expected 0 arguments",
+            Self::Root => ". Expected at most 1 prompt argument",
+        };
+        self.usage(&format!(
             "error: too many arguments{what} but got {}: {}.",
             args.len(),
             args.join(", ")
-        ),
-        config,
-    )
+        ))
+    }
 }
 
 fn split_flag<'a>(arg: &'a OsStr, options: &[Flag]) -> Option<(Flag, Option<&'a OsStr>)> {
@@ -381,7 +420,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Action, String>
         format: Format::Stream,
         thinking: false,
     };
-    let mut config = ConfigOptions::default();
+    let mut config = HashMap::new();
     let mut operands = Vec::new();
     let mut invalid = None;
     let mut help = false;
@@ -403,11 +442,17 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Action, String>
                         SET.error("requires an API key containing a non-whitespace character")
                     );
                 }
-                config.set = Some(key);
+                config.insert(SET.long, Action::Set(key));
             }
-            Some((SHOW, _)) => config.show = true,
-            Some((CLEAR, _)) => config.clear = true,
-            Some((PATH, _)) => config.path = true,
+            Some((SHOW, _)) => {
+                config.insert(SHOW.long, Action::Show);
+            }
+            Some((CLEAR, _)) => {
+                config.insert(CLEAR.long, Action::Clear);
+            }
+            Some((PATH, _)) => {
+                config.insert(PATH.long, Action::Path);
+            }
             Some((HELP, _)) => help = true,
             Some((VERSION, _)) => return Ok(Action::Version),
             Some((MODEL, v)) => {
@@ -460,43 +505,26 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Action, String>
         });
     }
     if let Some(flag) = invalid {
-        return Err(unknown(&flag, in_config));
+        let command = if in_config {
+            Command::Config
+        } else {
+            Command::Root
+        };
+        return Err(command.unknown(&flag));
     }
     if in_config {
         if let Some((_, extra)) = operands.split_first()
             && !extra.is_empty()
         {
-            return Err(excess(extra, true));
+            return Err(Command::Config.excess(extra));
         }
-        return config.action();
+        return config_actions()
+            .find_map(|flag| config.remove(flag.long))
+            .ok_or_else(config_help);
     }
     if operands.len() > 1 {
-        return Err(excess(&operands, false));
+        return Err(Command::Root.excess(&operands));
     }
     query.prompt = operands.pop();
     Ok(Action::Ask(query))
-}
-
-#[derive(Default)]
-struct ConfigOptions {
-    set: Option<String>,
-    show: bool,
-    clear: bool,
-    path: bool,
-}
-
-impl ConfigOptions {
-    fn action(self) -> Result<Action, String> {
-        if let Some(key) = self.set {
-            Ok(Action::Set(key))
-        } else if self.show {
-            Ok(Action::Show)
-        } else if self.clear {
-            Ok(Action::Clear)
-        } else if self.path {
-            Ok(Action::Path)
-        } else {
-            Err(config_help())
-        }
-    }
 }

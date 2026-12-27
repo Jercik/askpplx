@@ -89,7 +89,7 @@ pub fn effective() -> Result<Option<String>, String> {
 
 pub fn required() -> Result<String, String> {
     effective()?.ok_or_else(|| {
-        let mut message="Perplexity API key is required\nSet it with: export PERPLEXITY_API_KEY='your-api-key'\nOr store it: askpplx config --set-api-key 'your-api-key'".to_string();
+        let mut message = crate::cli::missing_key();
         if env::var_os("PERPLEXITY_API_KEY").is_some() {
             message.push_str("\nUnset PERPLEXITY_API_KEY to use a stored key.");
         }

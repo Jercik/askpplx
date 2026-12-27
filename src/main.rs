@@ -126,10 +126,7 @@ fn run(action: Action) -> Result<ExitCode, String> {
             };
             let prompt = prompt(&raw);
             if prompt.is_empty() {
-                diagnose(cli::usage(
-                    "Missing prompt. Try either command:\n  askpplx \"What is new?\"\n  cat article.txt | askpplx -S \"Summarize this article\"\nUse -S to give an instruction when reading from stdin.",
-                    false,
-                ));
+                diagnose(cli::missing_prompt());
                 return Ok(ExitCode::FAILURE);
             }
             let key = config::required()?;
